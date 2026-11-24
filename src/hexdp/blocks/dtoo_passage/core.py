@@ -140,22 +140,47 @@ def _rotate(points: np.ndarray, origin, axis, angle) -> np.ndarray:
     return p * c + np.cross(k, p) * s + np.outer(p @ k, k) * (1 - c) + np.asarray(origin, float)
 
 
-def periodic_check(solid, roles, n_blades, origin=(0, 0, 0), axis=(0, 0, 1)) -> dict:
+def _compound(faces):
+    from OCC.Core.BRep import BRep_Builder
+    from OCC.Core.TopoDS import TopoDS_Compound
+    c, bld = TopoDS_Compound(), BRep_Builder()
+    bld.MakeCompound(c)
+    for f in faces:
+        bld.Add(c, f)
+    return c
+
+
+def _dist_to(points: np.ndarray, shape) -> float:
+    """Largest distance of the sample points to the faces of ``shape`` (true surface distance, not node distance)."""
+    from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCC.Core.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCC.Core.gp import gp_Pnt
+    worst = 0.0
+    for p in points:
+        d = BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, p))).Vertex(), shape)
+        d.Perform()
+        worst = max(worst, d.Value())
+    return worst
+
+
+def periodic_check(solid, roles, n_blades, origin=(0, 0, 0), axis=(0, 0, 1), n_samples=150) -> dict:
     """Find the rotation (about the axis, +-360/n_blades) that maps the periodic_a faces onto the periodic_b faces.
-    Returns {"angle_rad", "angle_deg", "max_dev", "area_ratio"}; max_dev is the largest nearest-point distance of a
-    rotated periodic_a surface sample to the periodic_b sample (symmetric Hausdorff of the samples)."""
-    from scipy.spatial import cKDTree
+    Returns {"angle_rad", "angle_deg", "max_dev", "area_ratio"}; max_dev is the largest distance of rotated
+    periodic_a surface samples to the periodic_b surface and vice versa (symmetric, true surface distance)."""
     fl = faces_of(solid)
-    A = _surface_points([f for f, r in zip(fl, roles) if r == "periodic_a"])
-    B = _surface_points([f for f, r in zip(fl, roles) if r == "periodic_b"])
+    fa = [f for f, r in zip(fl, roles) if r == "periodic_a"]
+    fb = [f for f, r in zip(fl, roles) if r == "periodic_b"]
+    A, B = _surface_points(fa, max_pts=n_samples), _surface_points(fb, max_pts=n_samples)
     if not len(A) or not len(B):
         raise PassageError("invalid", "periodic_a / periodic_b faces missing")
-    tb, ta = cKDTree(B), cKDTree(A)
+    ca, cb = _compound(fa), _compound(fb)
     best = None
     for sgn in (1.0, -1.0):
         ang = sgn * 2 * math.pi / n_blades
-        R = _rotate(A, origin, axis, ang)
-        dev = max(float(tb.query(R)[0].max()), float(ta.query(_rotate(B, origin, axis, -ang))[0].max()))
+        dev = _dist_to(_rotate(A, origin, axis, ang), cb)
+        if best is not None and best[1] < dev:
+            continue
+        dev = max(dev, _dist_to(_rotate(B, origin, axis, -ang), ca))
         if best is None or dev < best[1]:
             best = (ang, dev)
     from OCC.Core.BRepGProp import brepgprop

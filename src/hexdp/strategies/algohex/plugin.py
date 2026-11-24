@@ -22,6 +22,13 @@ class AlgoHexStrategy:
     name = "algohex"
     params = {
         "size_max": ParamSpec(0.12, "maximum tet size of the AlgoHex input", unit="m", lower=0),
+        "tet_prep": ParamSpec("auto", "tet preparation: 'v5' (dtOO tistos .msh entity ids), 'named' (any .msh with "
+                                      "physical groups) or 'brep' (closed BREP solid + roles file); auto = by input"),
+        "roles": ParamSpec("", "roles file of a BREP passage (dtoo_passage roles.json: face_roles in BREP face order, "
+                               "or per-face centroids); empty = roles inferred from the geometry", kind="path"),
+        "h_rel": ParamSpec(0.025, "tet_prep brep: element size as a fraction of the bounding-box diagonal", lower=0),
+        "sharp": ParamSpec(40.0, "tet_prep brep: normal jump (deg) above which a BREP edge inside one role is a "
+                                 "feature curve", lower=0),
         "keep_prisms": ParamSpec(True, "keep the hub/shroud boundary layer in the AlgoHex domain"),
         "remesh_all": ParamSpec(0.0, "remesh the whole input at this size (0 = no remesh)", unit="m", lower=0),
         "n": ParamSpec(2000, "AlgoHex sizing parameter -n", lower=1),
@@ -55,6 +62,9 @@ class AlgoHexStrategy:
         if geo.path and str(geo.path).lower().endswith(".vtk"):
             return Score(0.4, ["general topology: no sweep direction or symmetry needed",
                                "input is already an AlgoHex tet mesh with feature tags (no tet_prep)"])
+        if geo.source is Source.CAD and geo.path and str(geo.path).lower().endswith((".brep", ".step", ".stp")):
+            return Score(0.35, ["general topology: no sweep direction or symmetry needed",
+                                "input is a CAD solid: tet_prep brep (feature curves = BREP edges between roles)"])
         if geo.source is not Source.MSH or not geo.path:
             return Score.no("tet_prep reads a gmsh .msh (the dtOO hybrid mesh)", missing=("dtOO .msh input",))
         return Score(0.4, ["general topology: no sweep direction or symmetry needed",
@@ -78,11 +88,23 @@ class AlgoHexStrategy:
             shutil.copyfile(geo.path, tet)               # an AlgoHex input already (HexMe): used as it is
             ctx.decide("algohex", "input is an AlgoHex tet mesh", [str(geo.path)])
         if not tet.exists():
-            args = ["--msh", geo.path, "--out-dir", ws, "--out", tet.name, "--size-max", params["size_max"]]
-            if params["keep_prisms"]:
-                args.append("--keep-prisms")
-            args += ["--remesh-all", params["remesh_all"]]
-            run_module(ctx, "hexdp.strategies.algohex.tet_prep", args, "tet_prep.log")
+            kind = params["tet_prep"]
+            if kind == "auto":
+                kind = "brep" if str(geo.path).lower().endswith((".brep", ".step", ".stp")) else "v5"
+            if kind == "brep":
+                args = [geo.path, ws, "--h-rel", params["h_rel"], "--sharp", params["sharp"]]
+                if params["roles"]:
+                    args += ["--roles", params["roles"]]
+                run_module(ctx, "hexdp.strategies.algohex.tet_prep_brep", args, "tet_prep.log")
+            elif kind == "named":
+                run_module(ctx, "hexdp.strategies.algohex.tet_prep_named",
+                           [geo.path, ws, "--size-max", params["size_max"]], "tet_prep.log")
+            else:
+                args = ["--msh", geo.path, "--out-dir", ws, "--out", tet.name, "--size-max", params["size_max"]]
+                if params["keep_prisms"]:
+                    args.append("--keep-prisms")
+                args += ["--remesh-all", params["remesh_all"]]
+                run_module(ctx, "hexdp.strategies.algohex.tet_prep", args, "tet_prep.log")
         else:
             self._warn_ignored(params, ctx)
             ctx.decide("algohex", "reuse tet.vtk", [str(tet)])

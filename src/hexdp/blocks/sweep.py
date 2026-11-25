@@ -8,7 +8,10 @@ k + 1 starts where stage k ends. The patches belong to loop 0; loop i is loop 0 
 
 Every stage is cut into levels on exact cylinders r = const (the last level of the last stage is the patches' end
 w = 1, e.g. a blade tip); every boundary node of the root section keeps its patch and arc fraction on all levels;
-the interior of a level is TFI + Winslow on the unrolled cylinder. Blocks: the root section's grid blocks x stages.
+the interior of a level is TFI + Winslow on the unrolled cylinder. Block corners of the section on a narrow strip
+slide to its end; with ``corner_slide`` every other section block corner slides per level to where its corner cells
+are best (slide_corners), else corners next to a patch joint keep the root's turning. Blocks: the root section's grid
+blocks x stages.
 Boundary names: <prefix> (side faces), <prefix>_tip (the end level).
 """
 
@@ -39,6 +42,16 @@ class SectionSweep:
         "narrow_ratio": ParamSpec(0.02, "a first-stage patch whose outer edge is shorter than this share of the "
                                   "section's outer length (and than half its root edge) is a narrow strip (e.g. a blunt "
                                   "trailing edge): block corners on it move to its end", lower=0),
+        "corner_slide": ParamSpec(False, "on every level, slide the section block corners along the level's loop to "
+                                  "where the corner cells are best (where the loop turns most: round leading/trailing "
+                                  "edges, smooth patch joints), one smooth path along the span per corner (side nodes "
+                                  "respaced by arc length); replaces the patch-joint turning match (narrow-strip "
+                                  "corners keep their move)"),
+        "slide_window": ParamSpec(1.0, "corner slide: search window around the root position, in patches", lower=0),
+        "slide_reach": ParamSpec(0.45, "corner slide: at most this share of the way to the next corner along a side "
+                                 "(twice that, at most 0.9, to a side's next grid-line anchor)", lower=0, upper=0.9),
+        "slide_shear": ParamSpec(1.0, "corner slide: exponent of the span edge's cosine in the corner cells' scaled "
+                                 "Jacobian (1 = exact; larger = straighter along the span)", lower=0),
     }
 
     def run(self, inputs, params, ctx=None):
@@ -46,7 +59,10 @@ class SectionSweep:
         src = next(v for v in inputs.values() if isinstance(v, dict) and "stages" in v)
         grading = [float(x) for x in str(params["grading"]).split(",")]
         return section_sweep(band, src["stages"], h=params["h"], grading=grading, prefix=params["prefix"],
-                             normal_cross=params["normal_cross"], narrow_ratio=params["narrow_ratio"])
+                             normal_cross=params["normal_cross"], narrow_ratio=params["narrow_ratio"],
+                             corner_slide=str(params["corner_slide"]).strip().lower() in ("1", "true", "yes", "on"),
+                             slide_window=float(params["slide_window"]),
+                             slide_reach=float(params["slide_reach"]), slide_shear=float(params["slide_shear"]))
 
 
 def _region(band, k):
@@ -90,24 +106,180 @@ def narrow_patches(patches, ratio=0.02):
             and L_end[k] < 0.5 * L_root[k]]
 
 
-def _respace(PHI, sides, move, npat):
+def _respace(PHI, sides, move, npat, Lq=None):
     """Patch coordinates (patch index + arc fraction) of the boundary nodes after moving the anchor nodes in ``move``
     ({node: shift}); the other nodes of a side keep their relative spacing between the anchors. ``sides`` =
-    [(nodes in order, anchor positions in it)]. Returns None when the order along a side would be lost."""
+    [(nodes in order, anchor positions in it)]. With the patch lengths ``Lq`` the spacing is kept in arc length (else in
+    patch coordinates). Returns None when the order along a side would be lost."""
     out = dict(PHI)
+    if Lq is not None:
+        Lq = np.asarray(Lq, float)
+        cum = np.r_[0.0, np.cumsum(Lq)]
+        Lt = cum[-1]
+
+        def arc(x):
+            n = np.floor(x).astype(int)
+            k = n % npat
+            return (n // npat) * Lt + cum[k] + (x - n) * Lq[k]
+
+        def coord(s):
+            cyc = np.floor(s / Lt)
+            r = s - cyc * Lt
+            k = np.clip(np.searchsorted(cum, r, side="right") - 1, 0, npat - 1)
+            return cyc * npat + k + (r - cum[k]) / Lq[k]
+    else:
+        arc = coord = (lambda x: x)
     for nodes, anch in sides:
         ph = np.unwrap(np.array([PHI[n] for n in nodes]), period=npat)
-        d = np.array([move.get(nodes[a], 0.0) for a in anch])
-        sg = 1.0 if ph[-1] >= ph[0] else -1.0
-        new = ph + np.interp(sg * ph, sg * ph[anch], d)           # np.interp wants increasing abscissae
+        s = arc(ph)
+        d = np.array([arc(ph[a] + move.get(nodes[a], 0.0)) - s[a] for a in anch])
+        sg = 1.0 if s[-1] >= s[0] else -1.0
+        new = s + np.interp(sg * s, sg * s[anch], d)               # np.interp wants increasing abscissae
         if np.any(np.diff(new) * sg <= 0):
             return None
-        for n, v in zip(nodes, new):
-            out[n] = v % npat
+        for n, v in zip(nodes, coord(new)):
+            out[n] = float(v) % npat
     return out
 
 
-def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", normal_cross=True, narrow_ratio=0.02):
+class _Loop:
+    """A level's section loop (patch curves in cyclic order) by arc length: patch coordinate (patch index + arc
+    fraction) <-> arc position, points at arc positions (3D, and unrolled about the axis: (r phi, z))."""
+
+    def __init__(self, curves):
+        self.Lq = np.array([_length(c) for c in curves])
+        self.cum = np.r_[0.0, np.cumsum(self.Lq)]
+        self.L = float(self.cum[-1])
+        self.npat = len(curves)
+        self.P = np.vstack([c[:-1] for c in curves] + [curves[0][:1]])
+        self.s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(self.P, axis=0), axis=1))]
+        self.s *= self.L / self.s[-1]
+        r0 = float(np.hypot(self.P[:, 0], self.P[:, 1]).mean())
+        U = np.c_[r0 * np.unwrap(np.arctan2(self.P[:, 1], self.P[:, 0])), self.P[:, 2]]
+        self.orient = np.sign(np.sum(U[:-1, 0] * U[1:, 1] - U[1:, 0] * U[:-1, 1])) or 1.0
+
+    def arc(self, x):                                              # monotone in x (also beyond one turn)
+        n = int(np.floor(x))
+        k = n % self.npat
+        return (n // self.npat) * self.L + self.cum[k] + (x - n) * self.Lq[k]
+
+    def coord(self, s):
+        s = s % self.L
+        k = min(int(np.searchsorted(self.cum, s, side="right")) - 1, self.npat - 1)
+        return k + (s - self.cum[k]) / self.Lq[k]
+
+    def rel(self, s):                                              # signed arc offset, wrapped to (-L/2, L/2]
+        return (s + self.L / 2) % self.L - self.L / 2
+
+    def at(self, s):
+        s = np.asarray(s, float) % self.L
+        return np.stack([np.interp(s, self.s, self.P[:, k]) for k in range(3)], -1)
+
+
+def corner_frame(loop, s_c, nbr, delta):
+    """A section block corner at arc position s_c + delta on a level's loop: (corner point, signed in-plane sine,
+    unit normal of the in-plane edges). The in-plane edges are the chords to the corner's neighbour nodes on its two
+    block sides; sine > 0 for a convex turn of the loop. ``nbr`` = [(neighbour offset, next anchor offset)] (signed arc
+    offsets from s_c) for the two sides; the side nodes between the corner and the next anchor keep their relative
+    arc spacing (as _respace with arc lengths). ``delta``: array of corner shifts (arc length)."""
+    delta = np.asarray(delta, float)
+    C = loop.at(s_c + delta)
+    ends = [loop.at(s_c + d1 + delta * (dA - d1) / dA) for d1, dA in nbr]
+    a, b = ends if nbr[0][0] < 0 else ends[::-1]                  # a: behind the corner, b: ahead (loop order)
+    u, v = a - C, b - C
+    n = np.cross(v, u)
+    nn = np.linalg.norm(n, axis=-1)
+    # convexity: turn from (C - a) to (b - C) about the axis-outward normal, oriented by the loop's sense
+    er = np.stack([C[..., 0], C[..., 1], np.zeros_like(C[..., 0])], -1)
+    er /= np.linalg.norm(er, axis=-1, keepdims=True) + 1e-300
+    sg = np.sign(np.einsum("...i,...i", n, er)) * loop.orient
+    sine = sg * nn / (np.linalg.norm(u, axis=-1) * np.linalg.norm(v, axis=-1) + 1e-300)
+    return C, sine, n / (nn[..., None] + 1e-300)
+
+
+def slide_corners(level_curves, PHI, corners, sides, root_curves, window=1.0, reach=0.45, shear=1.0, n_cand=81,
+                  skip=()):
+    """Generalised corner slide: on every level the section block corners move along the level's loop to where the
+    corner cells are best, within ``window`` patches of their root position and ``reach`` of the way to the next
+    corner along a side (2 reach, < 0.9, to the next grid-line anchor of a side), so the order is kept. One path per
+    corner over the levels (dynamic programming, the root (band) node fixed) maximises the smallest scaled Jacobian of
+    the corner cells' two corner nodes (in-plane sine x |cos| (span edge vs in-plane normal) ** ``shear``), then, among
+    the paths keeping that minimum, the sum of their logs: the corner goes to where the loop turns most (round
+    leading / trailing edges, smooth patch joints) and glides along the span without jumps (a jump tilts the span
+    edges). ``level_curves``: per level after the root the patch curves;
+    ``PHI``: root patch coordinates of the boundary nodes; ``sides``: [(nodes in order, anchor positions)].
+    Returns per level {corner: shift in patch coordinates} (corners in ``skip`` untouched)."""
+    loops = [_Loop(c) for c in [root_curves, *level_curves]]
+    out = [dict() for _ in level_curves]
+    for c in corners:
+        if c in skip:
+            continue
+        sd = []
+        for nodes, anch in sides:
+            if c not in nodes:
+                continue
+            i = nodes.index(c)
+            order, apos = (nodes, sorted(anch)) if i == 0 else (nodes[::-1], sorted(len(nodes) - 1 - a for a in anch))
+            if len(order) < 2:
+                continue
+            nxt = next((a for a in apos if a > 0), len(order) - 1)
+            sd.append((order[1], order[nxt]))
+        if len(sd) != 2:
+            continue
+        x0 = PHI[c]
+        cand, frames = [], []
+        for lp in loops:
+            s_c = lp.arc(x0)
+            nbr = [(lp.rel(lp.arc(PHI[n1]) - s_c), lp.rel(lp.arc(PHI[nA]) - s_c)) for n1, nA in sd]
+            dl = np.zeros(1)
+            ok = all(d1 != 0 and dA != 0 and np.sign(d1) == np.sign(dA) and abs(d1) <= abs(dA) for d1, dA in nbr) \
+                and np.sign(nbr[0][0]) != np.sign(nbr[1][0])
+            if not ok:                                                # not a corner between two sides: leave it
+                break
+            if frames:
+                lim = [(min(0.9, reach * (1 if nA in corners else 2)) * abs(dA), dA)
+                       for (n1, nA), (d1, dA) in zip(sd, nbr)]
+                lo = max(-min(a for a, dA in lim if dA < 0), lp.arc(x0 - window) - s_c)
+                hi = min(min(a for a, dA in lim if dA > 0), lp.arc(x0 + window) - s_c)
+                dl = np.unique(np.r_[np.linspace(min(lo, 0.0), max(hi, 0.0), n_cand), 0.0])
+            cand.append(dl)
+            frames.append(corner_frame(lp, s_c, nbr, dl))
+        if len(frames) < len(loops):
+            continue
+        # Viterbi over the levels: transition l-1 -> l scores the two corner nodes of the cell between them.
+        # Pass 1: the best reachable minimum (bottleneck); pass 2: the largest sum of log among the paths keeping it.
+        cell = []
+        for l in range(1, len(loops)):
+            C0, s0, n0 = frames[l - 1]
+            C1, s1, n1 = frames[l]
+            w = C0[None, :, :] - C1[:, None, :]                      # (cand l, cand l-1, 3)
+            w /= np.linalg.norm(w, axis=-1, keepdims=True) + 1e-300
+            top = s1[:, None] * np.abs(np.einsum("jik,jk->ji", w, n1)) ** shear
+            bot = s0[None, :] * np.abs(np.einsum("jik,ik->ji", w, n0)) ** shear
+            cell.append((np.minimum(top, bot), np.log(np.maximum(top, 1e-4)) + np.log(np.maximum(bot, 1e-4))))
+        Mp = np.full(1, np.inf)
+        for cm, _ in cell:
+            Mp = np.max(np.minimum(Mp[None, :], cm), axis=1)
+        m_star = float(Mp.max()) - 1e-9
+        Vp, back = np.zeros(1), []
+        for cm, sc in cell:
+            tr = Vp[None, :] + np.where(cm >= m_star, sc, -np.inf)
+            bk = np.argmax(tr, axis=1)
+            Vp = tr[np.arange(len(tr)), bk]
+            back.append(bk)
+        j = int(np.argmax(Vp))
+        for l in range(len(loops) - 1, 0, -1):
+            d = float(cand[l][j])
+            if d != 0.0:
+                lp = loops[l]
+                x = lp.coord(lp.arc(x0) + d)
+                out[l - 1][c] = (x - x0 + lp.npat / 2) % lp.npat - lp.npat / 2
+            j = int(back[l - 1][j])
+    return out
+
+
+def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", normal_cross=True, narrow_ratio=0.02,
+                  corner_slide=False, slide_window=1.0, slide_reach=0.45, slide_shear=1.0):
     m, C, P, R = band["mesh"], band["columns"], band["period"], band["r"]
     NB = int(band.get("symmetry", 1))
     oi, oj, G2 = m.oi, m.oj, band["G2"]
@@ -297,7 +469,7 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
             x = jn + sgn * np.linspace(0, 0.5, 400)[hit[0]]
             return x
 
-        def locations(curves, mu=1.0):
+        def locations(curves, mu=1.0, slide=None):
             """(patch, fraction) of the boundary nodes on a level: the root's, except block corners on a narrow strip
             move (by the narrowing of the strip) to its nearer end, and the anchor nodes there (where a grid line ends
             at the patch joint) beyond the joint, on the next patch, as far as the opposite side's nodes of the same
@@ -333,6 +505,22 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
                             ell = min(ell, 0.45 * Lq[(q + 1) % npat if dq > 0 else (q - 1) % npat])
                             tgt = coord(arc(end) + sgn * ell)
                             move[n] = lam * wrap(tgt - PHI[n])
+            if slide is not None:                                    # generalised corner slide (per level, smooth)
+                strip_moves = dict(move)
+                move.update({c: v for c, v in slide.items() if c not in strip_moves})
+                # sides with narrow-strip moves keep the patch-coordinate spacing (as without the slide)
+                s_strip = [sd for sd in sides if any(n in strip_moves for n in sd[0])]
+                s_arc = [sd for sd in sides if not any(n in strip_moves for n in sd[0])]
+                ph = _respace(PHI, s_arc, move, npat, Lq) if move else None
+                ph2 = _respace(PHI, s_strip, move, npat) if ph is not None and s_strip else {}
+                if ph is not None and ph2 is not None:
+                    ph.update({n: ph2[n] for sd in s_strip for n in sd[0]})
+                else:
+                    ph = None
+                if ph is None and strip_moves:
+                    ph = _respace(PHI, sides, strip_moves, npat)
+                ph = PHI if ph is None else ph
+                return {ij: (int(np.floor(v)) % npat, v - np.floor(v)) for ij, v in ph.items()}
             for c in corners:                                        # corners next to a patch joint: keep their turning
                 if c in move:
                     continue
@@ -353,29 +541,39 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
             ph = PHI if ph is None else ph
             return {ij: (int(np.floor(v)) % npat, v - np.floor(v)) for ij, v in ph.items()}
 
-        def level(faces, r, w=0.0, mu=1.0):
+        def level(curves, w=0.0, mu=1.0, slide=None):
             L = np.zeros((ni, nj, 3))
-            curves = [at_r(F, r) for F in faces]
-            locl = locations(curves, mu)
+            locl = locations(curves, mu, slide)
             for (i, j), (pi, t) in locl.items():
                 L[i, j] = at_fraction(curves[pi], np.array([t]))[:, 0]
             return winslow_on_cylinder(tfi(reorient(L, curves, w, locl)))
         n_lv = sum(len(lv) for lv in levels)
         ids = np.zeros((ni, nj, n_lv + 1), int)
         ids[:, :, 0] = S0
-        lv_i, bounds = 0, [0]
+        bounds = [0]
         r_first_end = r_end[0]
+        plan = []                                    # per level: stage, curves, cross-line weight, radius
         for sk, (faces, rr) in enumerate(zip(st_k, levels)):
             for r in rr:
-                lv_i += 1
                 # cross lines turn from the hub grid's direction (root) to the mid-line normal over the first stage
                 w = 1.0 if (sk > 0 or np.isnan(r)) else float(np.clip((r - R) / (r_first_end - R), 0, 1))
-                L = level(faces, r, w if normal_cross else 0.0, min(1.0, 2.0 * w))
-                for i in range(ni):
-                    for j in range(nj):
-                        pts.append(L[i, j])
-                        ids[i, j, lv_i] = len(pts) - 1
-            bounds.append(lv_i)
+                curves = [at_r(F, r) for F in faces]
+                r_lv = float(np.mean([np.hypot(c[:, 0], c[:, 1]).mean() for c in curves]))
+                plan.append((sk, curves, w, r_lv))
+            bounds.append(len(plan))
+        slides = [None] * len(plan)
+        if corner_slide:
+            strip_c = set()
+            for q, _ in strips:                      # corners on a narrow strip keep the strip move
+                strip_c |= {c for c in corners if abs(wrap(PHI[c] - q - 0.5)) < 0.48}
+            slides = slide_corners([p[1] for p in plan], PHI, corners, sides, root_curves, window=slide_window,
+                                   reach=slide_reach, shear=slide_shear, skip=strip_c)
+        for li, (sk, curves, w, _) in enumerate(plan):
+            L = level(curves, w if normal_cross else 0.0, min(1.0, 2.0 * w), slides[li])
+            for i in range(ni):
+                for j in range(nj):
+                    pts.append(L[i, j])
+                    ids[i, j, li + 1] = len(pts) - 1
         for a in range(len(cs)):
             for b in range(len(rs)):
                 for k0, k1 in zip(bounds[:-1], bounds[1:]):

@@ -154,7 +154,7 @@ class BlockModel:
         self._edge_batch()
         self._projection_sets()
         self._operator(bubble)
-        self.R = self.N = None
+        self.R = self.N = self.Y_r = None
         self.info = {"blocks": len(self.grids), "fine_nodes": len(self.P0), "cells": len(self.H),
                      "vertices": {k: int(v) for k, v in collections.Counter(self.vkind.values()).items()},
                      "edges": {k: int(v) for k, v in collections.Counter(e["kind"] for e in self.edges).items()},
@@ -581,6 +581,15 @@ class BlockModel:
         self.bquads = torch.as_tensor(np.concatenate(q))
         self.bquad_tag = np.concatenate(qt)
         self.Rq = self.Nq = None
+        self.proj_rows = torch.as_tensor(np.flatnonzero(stage >= 0))
+        # local size per fine node: longest start edge at it (a narrow strip must not freeze its neighbours)
+        h = np.zeros(len(self.P0))
+        from hexdp.core.blockstructure import HEX_EDGES
+        for a, b in HEX_EDGES:
+            l_ = np.linalg.norm(self.P0[self.H[:, a]] - self.P0[self.H[:, b]], axis=1)
+            np.maximum.at(h, self.H[:, a], l_)
+            np.maximum.at(h, self.H[:, b], l_)
+        self.h_node = torch.as_tensor(np.maximum(h, 1e-12 * self.scale), dtype=DT)
         self.chord0 = self.chord_error(torch.as_tensor(self.P0), exact=True)
 
     # ---------------------------------------------------------- dofs
@@ -652,15 +661,16 @@ class BlockModel:
         return out
 
     def state(self):
-        return ([x.detach().clone() for x in (self.xv, self.xs, self.xe, self.xg)],
-                None if self.R is None else self.R.clone(), None if self.N is None else self.N.clone())
+        c = lambda t: None if t is None else t.clone()  # noqa: E731
+        return ([x.detach().clone() for x in (self.xv, self.xs, self.xe, self.xg)], c(self.R), c(self.N),
+                c(getattr(self, "Y_r", None)), c(self.Rq), c(self.Nq))
 
     def set_state(self, st):
-        xs, R, N = st
+        xs, R, N, Yr, Rq, Nq = st
         with torch.no_grad():
             for x, y in zip((self.xv, self.xs, self.xe, self.xg), xs):
                 x.copy_(y)
-        self.R, self.N = R, N
+        self.R, self.N, self.Y_r, self.Rq, self.Nq = R, N, Yr, Rq, Nq
 
     # ---------------------------------------------------------- fill
     def _dsigma(self):
@@ -736,7 +746,8 @@ class BlockModel:
         with torch.no_grad():
             for st in (0, 1, 2, 3):
                 if st == 3:
-                    self.project_quads(self.fill())
+                    self.Y_r = self.fill()                 # the re-projected state (drift reference)
+                    self.project_quads(self.Y_r)
                     continue
                 Y = self.fill().numpy()
                 sel = np.flatnonzero(self.pstage == st)

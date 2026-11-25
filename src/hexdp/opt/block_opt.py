@@ -109,6 +109,7 @@ DEFAULTS = {
     "iterations": 300, "time_limit": 180.0, "reproject_every": 10, "sj_target": 0.2,
     "w_hinge": 1.0, "w_g1": 0.01, "untangle_metric": "mu2", "untangle_iterations": 300, "gamma": 0.5,
     "log_every": 10, "history": 20, "hausdorff_tol": 0.05, "w_hausdorff": 100.0,
+    "max_drift": 0.5,
 }
 
 
@@ -206,7 +207,11 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         g = torch.cat([x.grad.reshape(-1) if x.grad is not None else torch.zeros(n, dtype=DT)
                        for x, n in zip(params, sizes)]) if grad else None
         smin = sj.detach().min(1).values
-        info = {"loss": float(loss.detach()), "tau_min": float(tmop.det3(T.detach()).min()),
+        drift = 0.0
+        if model.R is not None:
+            pr = model.proj_rows
+            drift = float(((Y.detach()[pr] - model.Y_r[pr]).norm(dim=-1) / model.h_node[pr]).max()) if len(pr) else 0.0
+        info = {"loss": float(loss.detach()), "tau_min": float(tmop.det3(T.detach()).min()), "drift": drift,
                 "inverted": int((smin <= 0).sum()), "min_sj": float(smin.min())}
         return info, g
 
@@ -234,6 +239,9 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 x = get_x()
                 info, g = objective(eps, name)
                 opt.reset()
+                # only re-projected states are real (every boundary node on its surface): the best is taken here
+                if key(info) > best[0]:
+                    best = (key(info), model.state())
                 if barrier and not (np.isfinite(info["loss"]) and info["tau_min"] > 0):
                     model.set_state(best[1])            # the projection tangled a cell: back to the best state
                     x = get_x()
@@ -248,7 +256,8 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
             for _ in range(40):
                 set_x(x + a_ * d)
                 new, g_new = objective(eps, name)
-                fin = np.isfinite(new["loss"]) and (new["tau_min"] > 0 or not barrier)
+                fin = (np.isfinite(new["loss"]) and (new["tau_min"] > 0 or not barrier)
+                       and (new["drift"] <= p["max_drift"] or not barrier))
                 if fin and new["loss"] <= info["loss"] + 1e-4 * a_ * float(d @ g):
                     ok = True
                     break
@@ -263,15 +272,21 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
             opt.push((a_ * d), g_new - g)
             x, g, info = get_x(), g_new, new
             it_total += 1
-            if key(info) > best[0]:
-                best = (key(info), model.state())
             if not barrier:
-                eps = eps_fn(info)
+                e_new = eps_fn(info)
+                if e_new != eps:                         # the objective changed: re-evaluate, restart the history
+                    eps = e_new
+                    info, g = objective(eps, name)
+                    opt.reset()
             if verbose and it % p["log_every"] == 0:
                 print(f"[block_opt] {('untangle' if not barrier else 'improve'):8s} {it:4d} loss {info['loss']:.6g} "
                       f"min sJ {info['min_sj']:.4f} inv {info['inverted']} eps {eps:.2g} step {a_:.2g} "
                       f"best {best[0][1]:.4f} t {time.time() - t_start:.0f}s", flush=True)
                 log.append({"phase": "improve" if barrier else "untangle", "it": it, **info})
+        model.reproject()
+        info, _ = objective(eps, name, grad=False)
+        if key(info) > best[0]:
+            best = (key(info), model.state())
 
     # ---------------- phase 1: untangle (regularised barrier, eps continuation)
     if q_start["inverted"] > 0:
@@ -293,10 +308,19 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     if best is None or best[0][0] == 0:
         run_phase(p["metric"], lambda info: 0.0, p["iterations"], barrier=True)
     model.set_state(best[1])
+    with torch.no_grad():
+        Y_lin = model.fill()
     model.reproject()
     with torch.no_grad():
         Y = model.fill()
     q_end = quality(Y.numpy(), model.H)
+    jump = np.linalg.norm((Y - Y_lin).numpy(), axis=1)
+    q_end["reprojection_jump_max"] = float(jump.max())
+    if verbose:
+        j = int(jump.argmax())
+        print(f"[block_opt] final re-projection: max jump {jump.max():.3g} at node {j} (level {model.level[j]}, "
+              f"stage {model.pstage[j]}); min sJ before {quality(Y_lin.numpy(), model.H)['min_sj']:.4f} after "
+              f"{q_end['min_sj']:.4f}", flush=True)
     ch_end = float(model.chord_error(Y, exact=True).max())
     q_input["chord_max"], q_end["chord_max"] = float(model.chord0.max()), ch_end
     accepted = (q_end["inverted"], -q_end["min_sj"]) < (q_input["inverted"], -q_input["min_sj"])

@@ -60,8 +60,9 @@ def boundary_deviation(model, Y) -> dict:
 
 def hausdorff(model, Y, stride: int = 3) -> dict:
     """Two-sided distance between the mesh boundary and the reference surfaces, per surface tag: max
-    distance of the boundary nodes to their surface and of the surface's sample points (triangle corners,
-    every stride-th) to the mesh boundary triangulation of that tag. Returns {"max": .., "per_tag": {..}}."""
+    distance of the boundary nodes to their surface and of the surface's sample points (model.samp: triangle
+    corners, trimmed to the part the start boundary covers) to the mesh boundary triangulation of that tag.
+    Returns {"max": .., "per_tag": {..}}."""
     from hexdp.core.geometry import TriSurface
     from hexdp.opt.dof import grid_tris
     Yn = np.asarray(Y.detach().numpy() if torch.is_tensor(Y) else Y)
@@ -72,7 +73,7 @@ def hausdorff(model, Y, stride: int = 3) -> dict:
         d1 = float(S.project(Yn[ii])[2].max())
         tris = [grid_tris(Yn[f["ids"]]) for f in fs]
         MS = TriSurface(*(np.concatenate([x[i] for x in tris]) for i in range(3)), k=8)
-        _, d2 = MS.project(S.ts.A[::stride])
+        _, d2 = MS.project(model.samp[model.samp_tag == model.tag_index[t]])
         out[str(t)] = {"mesh_to_surface": d1, "surface_to_mesh": float(d2.max()),
                        "source": model.surface_source.get(t, "")}
     return {"max": max(max(v["mesh_to_surface"], v["surface_to_mesh"]) for v in out.values()), "per_tag": out}
@@ -194,7 +195,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     chord_max = float(model.chord0.max()) * (1 + float(p["hausdorff_tol"]))
     chord_max = max(chord_max, 1e-9 * model.scale)
     # surface -> mesh bound: the start's largest sample distance, plus the tolerance
-    samp_max = max(float(model.samp_d0.max()) * (1 + float(p["hausdorff_tol"])), 1e-9 * model.scale)
+    samp_max = (model.samp_tagmax0 * (1 + float(p["hausdorff_tol"]))).clamp(min=1e-9 * model.scale)
     log = []
 
     def get_x():

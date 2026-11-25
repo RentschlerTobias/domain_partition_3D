@@ -619,7 +619,24 @@ class BlockModel:
         self.samp, self.samp_tag = np.concatenate(ss), np.concatenate(st_)
         self.samp_t = torch.as_tensor(self.samp, dtype=DT)
         self.samp_ids = self.samp_w = None
+        d0 = self.project_samples(self.P0).numpy()
+        # trimmed reference: drop samples the start boundary does not cover (e.g. the hub cylinder under the
+        # blade root): farther from the mesh than twice the tag's largest start chord error
+        ch0 = self.chord0.numpy()
+        keep = np.ones(len(d0), bool)
+        for ti in np.unique(self.samp_tag):
+            m = self.samp_tag == ti
+            lim = 2.0 * float(ch0[self.bquad_tag == ti].max()) if (self.bquad_tag == ti).any() else np.inf
+            keep[m] = d0[m] <= max(lim, 1e-9 * self.scale)
+        self.samp, self.samp_tag = self.samp[keep], self.samp_tag[keep]
+        self.samp_t = torch.as_tensor(self.samp, dtype=DT)
+        self.samp_trimmed = int((~keep).sum())
         self.samp_d0 = self.project_samples(self.P0)
+        # per sample the start maximum of its tag (the per-surface Hausdorff bound)
+        self.samp_tagmax0 = torch.zeros(len(self.samp), dtype=DT)
+        for ti in np.unique(self.samp_tag):
+            m = torch.as_tensor(self.samp_tag == ti)
+            self.samp_tagmax0[m] = self.samp_d0[m].max()
 
     # ---------------------------------------------------------- dofs
     def _init_dofs(self):

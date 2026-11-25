@@ -43,11 +43,11 @@ def from_rotor_npz(path, names: dict) -> dict:
     # the hub of revolution: cylinder r_hub between z0 and z1, and the two end discs (analytic, fine)
     if all(k in z.files for k in ("r_hub", "z0", "z1")):
         R, z0, z1 = float(z["r_hub"]), float(z["z0"]), float(z["z1"])
-        ph = np.linspace(0, 2 * np.pi, 1441)
-        zz = np.linspace(z0, z1, max(2, int(abs(z1 - z0) / (2 * np.pi * R / 1440)) + 1))
+        ph = np.linspace(0, 2 * np.pi, 361)                  # chord error R (1 - cos(pi/360)) ~ 4e-5 R
+        zz = np.linspace(z0, z1, max(2, int(abs(z1 - z0) / (2 * np.pi * R / 360)) + 1))
         Ph, Zz = np.meshgrid(ph, zz, indexing="ij")
         cyl = np.stack([R * np.cos(Ph), R * np.sin(Ph), Zz], -1)
-        rr = np.linspace(0, R, 200)
+        rr = np.linspace(0, R, 21)
         Ph2, Rr = np.meshgrid(ph, rr, indexing="ij")
         for name, val in (("hub_mantle", cyl), ("hub_z0", np.stack([Rr * np.cos(Ph2), Rr * np.sin(Ph2), np.full_like(Rr, z0)], -1)),
                           ("hub_z1", np.stack([Rr * np.cos(Ph2), Rr * np.sin(Ph2), np.full_like(Rr, z1)], -1))):

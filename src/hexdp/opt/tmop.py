@@ -61,6 +61,13 @@ METRICS = {
 
 
 # ------------------------------------------------------------------ Jacobians
+def det3(A: torch.Tensor) -> torch.Tensor:
+    """Determinant of [..., 3, 3] as the triple product of the rows (much faster than an LU per matrix,
+    with a cheap exact gradient)."""
+    r0, r1, r2 = A.unbind(-2)
+    return (r0 * torch.linalg.cross(r1, r2, dim=-1)).sum(-1)
+
+
 def corner_jacobians(cells: torch.Tensor) -> torch.Tensor:
     """cells [N, 8, 3] (VTK hex order) -> A [N, 8, 3, 3], A[..., :, c] = edge vector c at the corner."""
     nb = torch.as_tensor(CORNER_NB, device=cells.device)
@@ -79,7 +86,7 @@ def grid_cells(X: torch.Tensor) -> torch.Tensor:
 def scaled_jacobian(A: torch.Tensor) -> torch.Tensor:
     """A [..., 3, 3] -> det(A) / (|a1| |a2| |a3|), the corner scaled Jacobian."""
     n = A.norm(dim=-2).clamp(min=1e-300)
-    return torch.linalg.det(A) / n.prod(-1)
+    return det3(A) / n.prod(-1)
 
 
 # ------------------------------------------------------------------ targets
@@ -110,7 +117,7 @@ def lengths_init(A0: torch.Tensor) -> torch.Tensor:
 def lengths_cube(A0: torch.Tensor) -> torch.Tensor:
     """'cube' target: an ideal cube of the local start size, h = (mean |det A0| over the cell)^(1/3)
     -> [N, 8, 3]."""
-    h = torch.linalg.det(A0).abs().mean(-1).clamp(min=1e-300) ** (1.0 / 3.0)        # [N]
+    h = det3(A0).abs().mean(-1).clamp(min=1e-300) ** (1.0 / 3.0)        # [N]
     return h[:, None, None].expand(A0.shape[0], 8, 3).clone()
 
 
@@ -147,7 +154,7 @@ def metric(T: torch.Tensor, name: str = "mu2", eps: float = 0.0, gamma: float = 
     'garanzha'."""
     if name not in METRICS:
         raise ValueError(f"unknown TMOP function '{name}', known: {', '.join(METRICS)}")
-    tau = torch.linalg.det(T)
+    tau = det3(T)
     c = chi(tau, eps)
     fro2 = (T * T).sum((-1, -2))
     if name == "mu2":

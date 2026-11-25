@@ -58,6 +58,26 @@ def boundary_deviation(model, Y) -> dict:
             "max_move": float(np.linalg.norm(Yn - model.P0, axis=1).max())}
 
 
+def hausdorff(model, Y, stride: int = 3) -> dict:
+    """Two-sided distance between the mesh boundary and the reference surfaces, per surface tag: max
+    distance of the boundary nodes to their surface and of the surface's sample points (triangle corners,
+    every stride-th) to the mesh boundary triangulation of that tag. Returns {"max": .., "per_tag": {..}}."""
+    from hexdp.core.geometry import TriSurface
+    from hexdp.opt.dof import grid_tris
+    Yn = np.asarray(Y.detach().numpy() if torch.is_tensor(Y) else Y)
+    out = {}
+    for t, S in model.surf.items():
+        fs = [f for f in model.faces if f["boundary"] and f["tag"] == t]
+        ii = np.unique(np.concatenate([f["ids"].ravel() for f in fs]))
+        d1 = float(S.project(Yn[ii])[2].max())
+        tris = [grid_tris(Yn[f["ids"]]) for f in fs]
+        MS = TriSurface(*(np.concatenate([x[i] for x in tris]) for i in range(3)), k=8)
+        _, d2 = MS.project(S.ts.A[::stride])
+        out[str(t)] = {"mesh_to_surface": d1, "surface_to_mesh": float(d2.max()),
+                       "source": model.surface_source.get(t, "")}
+    return {"max": max(max(v["mesh_to_surface"], v["surface_to_mesh"]) for v in out.values()), "per_tag": out}
+
+
 def wall_axis(model, first_height: float) -> torch.Tensor:
     """Per fine cell the local axis normal to a wall face of its block (-1: none)."""
     out = -np.ones(len(model.H), np.int64)
@@ -109,7 +129,7 @@ DEFAULTS = {
     "iterations": 300, "time_limit": 180.0, "reproject_every": 10, "sj_target": 0.2,
     "w_hinge": 1.0, "w_g1": 0.01, "untangle_metric": "mu2", "untangle_iterations": 300, "gamma": 0.5,
     "log_every": 10, "history": 20, "hausdorff_tol": 0.05, "w_hausdorff": 100.0,
-    "max_drift": 0.5,
+    "max_drift": 1.0,
 }
 
 
@@ -224,6 +244,8 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     def run_phase(name, eps_fn, iters, barrier, stop_untangled=False, tmax=None):
         nonlocal best, it_total, n_back
         opt = LBFGS(p["history"])
+        every, drift_max = int(p["reproject_every"]), float(p["max_drift"])
+        last_rp = 0
         x = get_x()
         eps = eps_fn(None)
         info, g = objective(eps, name)
@@ -234,7 +256,8 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 break
             if stop_untangled and info["inverted"] == 0 and info["tau_min"] > 0:
                 break
-            if it and it % p["reproject_every"] == 0:
+            if it and it - last_rp >= every:
+                last_rp = it
                 model.reproject()
                 x = get_x()
                 info, g = objective(eps, name)
@@ -243,9 +266,12 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 if key(info) > best[0]:
                     best = (key(info), model.state())
                 if barrier and not (np.isfinite(info["loss"]) and info["tau_min"] > 0):
-                    model.set_state(best[1])            # the projection tangled a cell: back to the best state
+                    # the projection tangled a cell (the tangent planes were too far off): back to the best
+                    # state, re-project more often and allow less drift
+                    model.set_state(best[1])
                     x = get_x()
                     info, g = objective(eps, name)
+                    every, drift_max = max(2, every // 2), max(0.05, drift_max / 2)
             d = opt.direction(g)
             if float(d @ g) >= 0:
                 opt.reset()
@@ -257,7 +283,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 set_x(x + a_ * d)
                 new, g_new = objective(eps, name)
                 fin = (np.isfinite(new["loss"]) and (new["tau_min"] > 0 or not barrier)
-                       and (new["drift"] <= p["max_drift"] or not barrier))
+                       and (new["drift"] <= drift_max or not barrier))
                 if fin and new["loss"] <= info["loss"] + 1e-4 * a_ * float(d @ g):
                     ok = True
                     break
@@ -346,6 +372,9 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
     res = optimise(model, verbose=verbose, **p)
     Y = res.pop("Y")
     res["boundary"] = boundary_deviation(model, Y)
+    h0, h1 = hausdorff(model, model.P0), hausdorff(model, Y)
+    res["hausdorff"] = {"before": h0["max"], "after": h1["max"], "ratio": h1["max"] / max(h0["max"], 1e-300),
+                        "per_tag_before": h0["per_tag"], "per_tag_after": h1["per_tag"]}
     res["model"] = model.info
     res["surfaces"] = src
     res["total_s"] = round(time.time() - t0, 2)
@@ -411,7 +440,7 @@ def main(argv=None):
         pickle.dump(out, fh)
     with open(a.out + ".json", "w") as fh:
         json.dump(rep, fh, indent=1, default=float)
-    print(json.dumps({k: rep[k] for k in ("input", "start_fill", "result", "boundary", "time_s", "accepted", "surfaces")},
+    print(json.dumps({k: rep[k] for k in ("input", "result", "hausdorff", "time_s", "total_s", "accepted", "surfaces")},
                      indent=1, default=float))
 
 

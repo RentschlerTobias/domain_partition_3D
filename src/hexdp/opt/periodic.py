@@ -272,8 +272,9 @@ def mismatch(bs, match, R, points=None):
 def unify_divisions(bs, match, tol: float = 1e-8):
     """A copy of bs in which every pair of sheets crossed by a matched periodic edge pair has one cell
     count (the larger), so the two sides can be coupled node by node. Every block of a changed sheet is
-    resampled along that axis by a cubic spline in the index parameter (a linear operator: the shared
-    faces of two blocks get the same nodes, the sheet stays conforming), the grading shape is kept.
+    resampled along that axis in the index parameter (PCHIP, or a cubic spline when a block has two
+    changed axes; both give two blocks the same nodes on a shared face, so the sheet stays conforming),
+    the grading shape is kept.
     Returns (new bs, {sheet edge key: (old, new)} report)."""
     import copy
 
@@ -311,17 +312,24 @@ def unify_divisions(bs, match, tol: float = 1e-8):
     changed = {si: (count(si), new_n[si]) for si in range(len(sheets)) if new_n[si] != count(si)}
     if not changed:
         return bs, {}
+    from scipy.interpolate import PchipInterpolator
     P = bs.fine_points
+    axes_of = []
+    for b in range(bs.n_blocks):
+        c8 = bs.blocks[b]
+        axes_of.append([ax for ax in range(3)
+                        if sheet_of[frozenset((int(c8[PARALLEL[ax][0][0]]), int(c8[PARALLEL[ax][0][1]])))] in changed])
+    # shape-preserving cubic (PCHIP: no overshoot, so a strongly curved or graded line cannot fold) when no
+    # block has two changed axes (PCHIP is not linear: two resamplings in different orders would differ
+    # on a shared face); else the cubic spline (linear in the data, so the order does not matter)
+    interp = PchipInterpolator if max(len(a) for a in axes_of) <= 1 else CubicSpline
     blocks_X = []
     for b, G in enumerate(bs.grids):
         X = P[G]
         c8 = bs.blocks[b]
-        for ax in range(3):
-            i, j = PARALLEL[ax][0]
-            si = sheet_of[frozenset((int(c8[i]), int(c8[j])))]
-            if si in changed:
-                n0, n1 = changed[si]
-                X = CubicSpline(np.linspace(0, 1, n0 + 1), X, axis=ax)(np.linspace(0, 1, n1 + 1))
+        for ax in axes_of[b]:
+            n0, n1 = changed[sheet_of[frozenset((int(c8[PARALLEL[ax][0][0]]), int(c8[PARALLEL[ax][0][1]])))]]
+            X = interp(np.linspace(0, 1, n0 + 1), X, axis=ax)(np.linspace(0, 1, n1 + 1))
         blocks_X.append(X)
     # weld: shared faces carry the same nodes up to rounding
     allp = np.concatenate([X.reshape(-1, 3) for X in blocks_X])

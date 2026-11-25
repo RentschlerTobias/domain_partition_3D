@@ -228,6 +228,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
         return float(((Yd[pr] - model.Y_r[pr]).norm(dim=-1) / model.h_node[pr]).max())
 
     best = ((-inv0, float(sjc.min())), model.state())
+    inv_cur = inv0
     log, freed_all = [], set()
     ring, stall, rounds = int(p["local_ring"]), 0, 0
     reason = "rounds"
@@ -276,6 +277,12 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
         with torch.no_grad():
             Y = model.fill()
         sj_a0 = tmop.scaled_jacobian(tmop.corner_jacobians(Y[Ha])).min(1).values
+        valid0 = sj_a0 > 0                             # a tangled start: no valid cell may tangle
+        eps_l = 0.0
+        if not bool(valid0.all()):                     # the TMOP term regularised (Garanzha chi) while tangled
+            with torch.no_grad():
+                tau0 = tmop.det3(tmop.corner_jacobians(Y[Ha]) @ Wa)
+            eps_l = float(max(1e-3, 2 * float((-tau0.min()).clamp(min=0))))
         c_oth = torch.minimum(sj_a0[oth_pos], torch.tensor(max(gmin + band, float(p["local_floor"])), dtype=DT))
         c_scale = max(float(c_oth.min()) if len(oth_pos) else gmin, 1e-3)
         gref = {"v": min(gmin, float(sj_a0.min()))}    # a re-projection may lower it a little
@@ -299,7 +306,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
                     cm = sj[oth_pos].min(1).values
                     loss = loss + p["w_guard"] * ((torch.relu(c_oth - cm) / c_scale) ** 2).sum()
                 if p["w_local_mu"] > 0:
-                    mu = tmop.metric(A @ Wa, p["metric"], 0.0, gamma=p["gamma"])
+                    mu = tmop.metric(A @ Wa, p["metric"], eps_l, gamma=p["gamma"])
                     loss = loss + p["w_local_mu"] * mu.mean()
                 if p["w_hausdorff"] > 0 and model.Rq is not None:
                     ch = model.chord_error(Yv)
@@ -312,7 +319,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
                                for x, n in zip(params, sizes)])[idx]
             sjd = sj.detach()
             why = ""
-            if not bool(sjd.min() > 0) or not np.isfinite(float(loss.detach())):
+            if bool(((sjd.min(1).values <= 0) & valid0).any()) or not np.isfinite(float(loss.detach())):
                 why = "tangled"
             elif len(oth_pos) and not bool((sjd[oth_pos].min(1).values >= c_oth - 1e-12).all()):
                 why = "guard"
@@ -392,7 +399,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             Y = model.fill()
         sjn = cell_sj(model, Y)
         inv, gnew = int((sjn <= 0).sum()), float(sjn.min())
-        if (inv > inv0 or gnew < gmin) and good is not None:
+        if (inv > inv_cur or gnew < gmin) and good is not None:
             model.set_state(good[0])                   # the final projection tangled: last good state
             with torch.no_grad():
                 Y = model.fill()
@@ -400,7 +407,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             inv, gnew = int((sjn <= 0).sum()), float(sjn.min())
             cnt["fallback"] = 1
         ch = float(model.chord_error(Y, exact=True).max())
-        ok = inv <= inv0 and gnew >= gmin - 1e-12 and ch <= max(ch_lim, 1e-9 * model.scale)
+        ok = inv <= inv_cur and gnew >= gmin - 1e-12 and ch <= max(ch_lim, 1e-9 * model.scale)
         gain = gnew - gmin if ok else 0.0
         rec.update(accepted=ok, gain=gain, min_after=gnew if ok else gmin, iterations=n_it, chord=ch, min_solve=min_solve, **cnt,
                    t=round(time.time() - t_start, 1))
@@ -409,6 +416,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
         if ok:
             touched |= amask
             sjc = sjn
+            inv_cur = inv
             freed_all |= set(idx.tolist())
             if (-inv, gnew) > best[0]:
                 best = ((-inv, gnew), model.state())
@@ -640,12 +648,9 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     # ---------------- local mode: worst-k max-min on the dofs that influence the worst cells
     local_rep = None
     if mode != "global":
-        if q_start["inverted"] > 0:
-            # untangling needs the global phase; local only acts on valid structures
-            model.reproject()
-            touched[:] = True
-            mode_eff = "global"
-        else:
+        # local max-min also on a tangled start (no valid cell may tangle, the worst rise); what stays
+        # tangled goes to the global untangling below
+        if True:
             mode_eff = mode
             t_l = time.time()
             local_rep = run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace, verbose)
@@ -653,14 +658,16 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
             stop["local_s"] = round(time.time() - t_l, 2)
             stop["reason"] = local_rep["stop"]
             model.set_state(best[1])
-            if mode == "local_then_global":
+            if mode == "local_then_global" or best[0][0] < 0:
                 model.reproject()                          # the global phase needs every tangent plane
                 touched[:] = True
+            if best[0][0] < 0:
+                mode_eff = "global"
     else:
         mode_eff = "global"
     t_g = time.time()
     # ---------------- phase 1: untangle (regularised barrier, eps continuation)
-    if mode_eff == "global" and q_start["inverted"] > 0:
+    if mode_eff == "global" and (best[0][0] < 0 if best is not None else q_start["inverted"] > 0):
         state = {"eps": None}
 
         def eps_fn(info):
@@ -672,9 +679,20 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 c_min = float(tmop.chi(torch.tensor(info["tau_min"]), state["eps"]))
                 state["eps"] = max(min(state["eps"], tmop.untangle_eps(info["tau_min"], 0.1, state["eps"], c_min)), 1e-8)
             return state["eps"]
+        el = time.time() - t_start
         run_phase(p["untangle_metric"], eps_fn, p["untangle_iterations"], barrier=False, stop_untangled=True,
-                  tmax=p["time_limit"] / 2)
+                  tmax=max(p["time_limit"] / 2, el + 0.5 * (p["time_limit"] - el)))
         model.set_state(best[1])
+        if best[0][0] < 0 and mode != "global" and time.time() - t_start < 0.9 * float(p["time_limit"]):
+            # the untangling stalled with a few tangled cells left: max-min rounds on them
+            p2 = dict(p, local_time=float(p["time_limit"]) - (time.time() - t_start), mode="local")
+            model.freeze_projection()
+            lr2 = run_local(model, p2, params, sizes, Winv, chord_max, time.time(), touched, trace, verbose)
+            if lr2["best"][0] > best[0]:
+                best = lr2["best"]
+            model.set_state(best[1])
+            model.reproject()
+            stop["local_after_untangle"] = {"rounds": lr2["rounds"], "stop": lr2["stop"]}
     # ---------------- phase 2: improve (plain barrier)
     run_global = mode_eff == "global" or mode == "local_then_global"
     if run_global and not (float(p["stop_sj"]) > 0 and best is not None and best[0][0] == 0
@@ -714,7 +732,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
             "coupled": coupled, "input": q_input,
             "start_fill": q_start, "result": q_end, "iterations": it_total, "backtracks": n_back,
             "time_s": round(time.time() - t_start, 2), "log": log, "mode": mode,
-            "stop_reason": stop["reason"] or "iterations", "local_s": stop["local_s"], "global_s": stop["global_s"],
+            "stop_reason": stop["reason"] or "iterations", "local_after_untangle": stop.get("local_after_untangle"), "local_s": stop["local_s"], "global_s": stop["global_s"],
             "touched_nodes": int(touched.sum()), "touched": touched, "trace": [t for t in trace if t],
             "t_reach": {str(th): next((t[0] for t in trace if t and t[1] >= th), None) for th in (0.05, 0.08, 0.1)},
             **({"rounds": local_rep["rounds"], "dofs_freed_max": local_rep["dofs_freed_max"],
@@ -733,9 +751,40 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
     t0 = time.time()
     bs, per_cfg, per_rep = periodic_setup(bs, p.pop("periodic", "auto"), verbose=verbose)
     tris, src = surf.auto(bs, workspace) if p.pop("surfaces", "auto") == "auto" else ({}, "start boundary (refined)")
-    model = BlockModel(bs, bubble=p.pop("fill", "delta") == "delta", verbose=verbose, surfaces=tris,
-                       move_surface_vertices="vertices" in tuple(p.get("dofs", DEFAULTS["dofs"])),
-                       periodic=per_cfg, periodic_init=p.pop("periodic_init", "mean"))
+    kw = dict(bubble=p.pop("fill", "delta") == "delta", verbose=verbose, surfaces=tris,
+              move_surface_vertices="vertices" in tuple(p.get("dofs", DEFAULTS["dofs"])))
+    init = p.pop("periodic_init", "auto")
+    if per_cfg is None:
+        model = BlockModel(bs, **kw)
+    else:
+        # coupled start: both sides half way ('mean'), side b rotated onto a, or side a onto b; 'auto' builds
+        # all three and keeps the best start (fewest tangled cells, then the highest min sJ)
+        swap = {"R": per_cfg["R"].T, "pairs": (per_cfg["pairs"][1], per_cfg["pairs"][0]),
+                "angle_deg": -per_cfg["angle_deg"], "axis": per_cfg["axis"]}
+        cands = {"mean": (per_cfg, "mean"), "master_b": (per_cfg, "master"), "master_a": (swap, "master")}
+        names = list(cands) if init == "auto" else [{"mean": "mean", "master": "master_b"}.get(init, init)]
+        best_m, scores = None, {}
+        for nm in names:
+            c, ini = cands[nm]
+            m_ = BlockModel(bs, periodic=c, periodic_init=ini, **kw)
+            m_.freeze_projection()
+            mv = np.array(sorted(set(m_.master_v) | set(m_.slave_v)), np.int64)
+            me = np.array(sorted(set(m_.master_e) | set(m_.slave_e)), np.int64)
+            m_.reproject(rows=m_.affected_nodes(mv, me, ()))
+            with torch.no_grad():
+                q_ = quality(m_.fill().numpy(), m_.H)
+            scores[nm] = {"inverted": q_["inverted"], "min_sj": q_["min_sj"]}
+            k_ = (-q_["inverted"], q_["min_sj"])
+            if best_m is None or k_ > best_m[0]:
+                best_m = (k_, nm, c)
+            m_.R = m_.N = m_.Y_r = None
+            m_.Rq = m_.Nq = None
+        per_rep["start_candidates"] = scores
+        per_rep["start"] = best_m[1]
+        per_cfg = best_m[2]
+        if verbose:
+            print("[block_opt] periodic start", best_m[1], scores, flush=True)
+        model = BlockModel(bs, periodic=per_cfg, periodic_init=cands[best_m[1]][1], **kw)
     res = optimise(model, verbose=verbose, **p)
     Y = res.pop("Y")
     touched = res.pop("touched")
@@ -773,6 +822,13 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
         per_rep["mismatch_input"] = model.per_info["start_mismatch"] if model.per_info else None
         per_rep["mismatch_after"] = model.periodic_mismatch(Y) if model.per is not None else None
         res["periodic"] = per_rep
+    if model.per is not None and res["result"]["inverted"] > res["input"]["inverted"]:
+        # the coupling could not be made valid: the input (sides not coupled) stays
+        res["accepted"] = False
+        res["periodic"]["coupled_result_rejected"] = (f"coupled result has {res['result']['inverted']} tangled cells, "
+                                                      f"the input {res['input']['inverted']}")
+        res["coupled"] = False
+        return bs, res
     out = model.to_structure(Y) if (res["accepted"] or model.per is not None) else bs
     if model.per is not None:
         from hexdp.core.blockstructure import Interface
@@ -871,8 +927,9 @@ class BlockOptOp:
         "periodic": ParamSpec("auto", "periodic face pair: auto (couple side a = R side b node by node; detect R and "
                               "the block correspondence; unify the cell counts of coupled sheets if they differ), "
                               "match (couple only an already matching pair), off", choices=("auto", "match", "off")),
-        "periodic_init": ParamSpec("mean", "coupled start when the sides differ: mean (both sides move half way) "
-                                   "or master (side b is rotated onto side a)", choices=("mean", "master")),
+        "periodic_init": ParamSpec("auto", "coupled start when the sides differ: mean (both sides move half way), "
+                                   "master_b (side b rotated onto a), master_a (a onto b), auto (the best start of the "
+                                   "three)", choices=("auto", "mean", "master_b", "master_a")),
     }
 
     def applicable(self, bs, geo):

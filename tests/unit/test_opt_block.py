@@ -242,3 +242,16 @@ def test_local_then_global_and_global_stall():
                                 "hausdorff_max": 1e6},
                            verbose=False, threads=2)
     assert rep["stop_reason"].startswith("stall") and rep["time_s"] < 60
+
+
+def test_local_untangles_a_tangled_start():
+    """a block vertex pushed past its neighbours (tangled cells): local mode on a tangled start (max-min
+    rounds that never tangle a valid cell, then the global untangling for what is left) ends valid"""
+    bs = _box_nb(nb=4, n=2, vert=(1, 1, 1), move=(0.9, 0.85, 0.8))
+    sj0 = _sj_cells(bs.fine_points, bs)
+    assert sj0.min() < 0
+    out, rep = block_opt.run(bs, {"mode": "local", "time_limit": 60, "local_ring": 0, "local_ring_max": 2,
+                                  "local_stall_rounds": 3, "fill": "delta", "hausdorff_max": 1e6},
+                             verbose=False, threads=2)
+    sj1 = _sj_cells(out.fine_points, bs)
+    assert rep["accepted"] and (sj1 > 0).all() and rep["rounds"] >= 1

@@ -126,8 +126,8 @@ def bending_pairs(model, max_kink_deg: float = 30.0):
 # ------------------------------------------------------------------ optimiser
 DEFAULTS = {
     "metric": "mu2", "w_mode": "init", "first_height": 0.0, "dofs": ("vertices", "edges", "grading"),
-    "iterations": 300, "time_limit": 180.0, "reproject_every": 10, "sj_target": 0.2,
-    "w_hinge": 1.0, "w_g1": 0.01, "untangle_metric": "mu2", "untangle_iterations": 300, "gamma": 0.5,
+    "iterations": 300, "time_limit": 180.0, "reproject_every": 10, "sj_target": 0.3,
+    "w_hinge": 10.0, "w_g1": 0.01, "untangle_metric": "mu2", "untangle_iterations": 300, "gamma": 0.5,
     "log_every": 10, "history": 20, "hausdorff_tol": 0.05, "w_hausdorff": 100.0,
     "max_drift": 1.0,
 }
@@ -377,6 +377,9 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
                         "per_tag_before": h0["per_tag"], "per_tag_after": h1["per_tag"]}
     res["model"] = model.info
     res["surfaces"] = src
+    if res["accepted"] and res["hausdorff"]["ratio"] > 1.0 + float(p.get("hausdorff_max", 0.10)):
+        res["accepted"] = False                      # two-sided Hausdorff guard: keep the input
+        res["rejected"] = f"Hausdorff {res['hausdorff']['ratio']:.3f} x the input"
     res["total_s"] = round(time.time() - t0, 2)
     out = model.to_structure(Y) if res["accepted"] else bs
     return out, res
@@ -396,7 +399,7 @@ class BlockOptOp:
         "dofs": ParamSpec("vertices,edges,grading", "degrees of freedom (comma list of vertices, edges, grading)"),
         "fill": ParamSpec("delta", "delta: TFI of the changes on top of the strategy's fill (start = input "
                           "exactly); tfi: pure TFI of the block structure", choices=("delta", "tfi")),
-        "iterations": ParamSpec(600, "optimiser iterations", lower=0),
+        "iterations": ParamSpec(300, "optimiser iterations", lower=0),
         "time_limit": ParamSpec(180.0, "time limit", unit="s", lower=0),
         "sj_target": ParamSpec(0.3, "scaled Jacobian below which the hinge term acts", lower=0),
         "w_hinge": ParamSpec(10.0, "weight of the worst-cell hinge", lower=0),

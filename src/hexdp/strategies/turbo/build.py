@@ -29,12 +29,12 @@ ROLE_PATCH = {"hub": PatchRole.WALL, "shroud": PatchRole.WALL, "blade": PatchRol
 
 @dataclass
 class TurboParams:
-    topology: str = "o4"
+    topology: str = "c5"
     counts: Counts = field(default_factory=Counts)
     n_span: int = 24
     span_first: float = 0.01        # first cell at hub and shroud (fraction of the channel height)
     bl_first: float = 0.01          # first wall-normal cell at the blade (fraction of the j-line length)
-    smooth_iters: int = 300
+    smooth_iters: int = 5000
     w_curv: float = 1.0
     project_walls: bool = True
 
@@ -61,10 +61,12 @@ def build_passage(path, roles=None, prm: TurboParams | None = None, log=None) ->
         s_lev[0], s_lev[-1] = 0.0, 1.0
         meshes, layers = [], []
         q2d = []
+        X_prev = None
         for s in s_lev:
             L = make_layer(cad, ps, bg, pg, float(s))
             m = build_layer_mesh(L, prm.topology, prm.counts, w_curv=prm.w_curv, bl_first=prm.bl_first,
-                                 smooth_iters=prm.smooth_iters)
+                                 smooth_iters=prm.smooth_iters, X_init=X_prev)
+            X_prev = m.info.get("X_raw")
             layers.append(L)
             meshes.append(m)
             q2d.append(min(quality(m).values()))
@@ -178,7 +180,7 @@ def _layer_points(cad, ps, bg, pg, L, m, a_is_up, project, roles):
     out[b_ids] = ps.rotate(out[a_ids[j]])
     if project and L.s in (0.0, 1.0):
         w = "hub" if L.s == 0.0 else "shroud"
-        inner = np.where(~(fl["blade"] | fl["up"] | fl["low"]))[0]
+        inner = np.where(~(fl["blade"] | fl["up"] | fl["low"] | fl["inlet"] | fl["outlet"]))[0]
         out[inner] = cad.closest(roles[w][0], out[inner])
     return out
 
@@ -214,3 +216,77 @@ def fine_quality(bs: BlockStructure) -> dict:
         inv += int((J <= 0).sum())
         n += len(J)
     return {"min_sj": float(min(js)), "inverted": inv, "cells": n, "min_sj_per_block": [float(x) for x in js]}
+
+
+def boundary_nodes_by_role(bs: BlockStructure) -> dict[str, np.ndarray]:
+    """Fine node ids on the boundary faces of each role (from face_info + meta surface_names)."""
+    names = bs.meta.get("surface_names", {})
+    faces = bs.faces()
+    out: dict[str, set] = {}
+    for key, fi in bs.face_info.items():
+        role = names.get(fi.surface, names.get(str(fi.surface)))
+        b, ax, sd = faces[key][0]
+        G = bs.grids[b]
+        idx = [slice(None)] * 3
+        idx[ax] = -1 if sd else 0
+        out.setdefault(role, set()).update(G[tuple(idx)].ravel().tolist())
+    return {r: np.array(sorted(v)) for r, v in out.items()}
+
+
+def cad_distance(bs: BlockStructure, path, mesh_size_rel=0.01) -> dict:
+    """Two-sided distance between the block mesh boundary and the CAD faces, per role, relative to the bounding
+    box diagonal: mesh->CAD = exact closest point of every boundary fine node on its role's CAD face(s);
+    CAD->mesh = every node of a CAD face triangulation to the nearest boundary fine node of the same role
+    (an upper bound of the distance to the mesh surface). ``hausdorff_rel`` is the max of both."""
+    from scipy.spatial import cKDTree
+
+    nodes = boundary_nodes_by_role(bs)
+    tags = {v: int(k) for k, v in bs.meta["surface_names"].items()}
+    P = bs.fine_points
+    diag = float(np.linalg.norm(np.ptp(P, axis=0)))
+    out = {}
+    with Cad(path) as cad:
+        tri = cad.mesh_faces(mesh_size_rel * diag)
+        for role, ids in nodes.items():
+            f = tags[role]
+            Q = P[ids]
+            d1 = np.linalg.norm(cad.closest(f, Q) - Q, axis=1)
+            T = tri[f][0]
+            d2 = _dist_to_quads(T, _role_quads(bs, role, bs.meta["surface_names"])) if len(T) else np.zeros(1)
+            out[role] = {"mesh_to_cad": float(d1.max() / diag), "cad_to_mesh": float(d2.max() / diag)}
+    out["hausdorff_rel"] = max(max(v["mesh_to_cad"], v["cad_to_mesh"]) for v in out.values())
+    out["diag"] = diag
+    return out
+
+
+def _role_quads(bs, role, names):
+    """(n, 4, 3) corner points of the fine boundary quads of ``role``."""
+    faces = bs.faces()
+    out = []
+    for key, fi in bs.face_info.items():
+        if names.get(fi.surface, names.get(str(fi.surface))) != role:
+            continue
+        b, ax, sd = faces[key][0]
+        G = bs.grids[b]
+        idx = [slice(None)] * 3
+        idx[ax] = -1 if sd else 0
+        F = bs.fine_points[G[tuple(idx)]]
+        out.append(np.stack([F[:-1, :-1], F[1:, :-1], F[1:, 1:], F[:-1, 1:]], -2).reshape(-1, 4, 3))
+    return np.vstack(out)
+
+
+def _dist_to_quads(T, Q, k=64):
+    """Distance of points T to the surface of quads Q (two triangles each), over the k quads with the nearest
+    centroids."""
+    from scipy.spatial import cKDTree
+
+    from hexdp.core.geometry import closest_on_tris
+
+    _, idx = cKDTree(Q.mean(1)).query(T, k=min(k, len(Q)))
+    idx = np.atleast_2d(idx.T).T if idx.ndim == 1 else idx
+    best = np.full(len(T), np.inf)
+    for a, b, c in ((0, 1, 2), (0, 2, 3)):
+        A, B, C = Q[idx, a], Q[idx, b], Q[idx, c]
+        R = closest_on_tris(T[:, None, :], A, B, C)
+        best = np.minimum(best, np.linalg.norm(R - T[:, None, :], axis=-1).min(1))
+    return best

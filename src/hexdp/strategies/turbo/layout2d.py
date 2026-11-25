@@ -123,9 +123,9 @@ def blade_distribution(loop: Loop, a0: float, a1: float, n: int, w_curv: float, 
 # ------------------------------------------------------------------------------------------- topology
 @dataclass
 class Counts:
-    n_le: int = 16        # LE cap = inlet (o4) / cut line (h6)
+    n_le: int = 20        # LE cap = inlet (o4) / cut line (h6)
     n_side: int = 40      # blade side = periodic (bladed part)
-    n_te: int = 12        # TE cap = outlet / cut line
+    n_te: int = 16        # TE cap = outlet / cut line; c5: wake cut
     n_r: int = 24         # wall normal (blade -> outer)
     n_in: int = 8         # h6: inlet H block length
     n_out: int = 16       # h6: outlet H block length
@@ -180,11 +180,16 @@ def _corner_vertex(loop: Loop, a_lo: float, a_hi: float, target: np.ndarray, fra
 
 
 def build_layer_mesh(layer: Layer, topology: str, cnt: Counts, *, w_curv=1.0, cap_frac=0.12, cut_frac=0.5,
-                     bl_first=0.0, smooth_iters=400, omega=0.3, vertex_frac=(0.02, 0.35)) -> Mesh2D:
+                     bl_first=0.0, smooth_iters=400, omega=0.3, vertex_frac=(0.02, 0.35), c5=None, X_init=None) -> Mesh2D:
     """The layer mesh. ``cap_frac``: the LE/TE vertices are searched within this fraction of the side length from
     LE/TE ... (vertex_frac gives the search window as fractions of the side arc length); ``cut_frac``: h6 cut line
     position between the channel end (0) and the LE/TE (1); ``bl_first``: first wall-normal cell as a fraction of
     the j-line length (0: no grading)."""
+    if topology == "c5":
+        return build_c5(layer, cnt, w_curv=w_curv, bl_first=bl_first, iters=max(smooth_iters, 1), X_init=X_init,
+                        **(c5 or {}))
+    if topology == "o4w":
+        return build_o4_winslow(layer, cnt, w_curv=w_curv, bl_first=bl_first, iters=max(smooth_iters, 1))
     loop = make_loop(layer)
     P = abs(layer.pitch)
     a_is_up = layer.pitch < 0                      # periodic_b = a rotated by pitch: a is the upper side if pitch < 0
@@ -466,3 +471,283 @@ def quality(mesh: Mesh2D):
         sgn = np.sign(np.median(J))
         out[name] = float((J * sgn).min())
     return out
+
+
+# ------------------------------------------------------------------------------------------- o4 as one O-grid
+def chord_vertex(loop: Loop, side: str, c: float) -> float:
+    """Arc length of the point on the lower (0 .. a_te) or upper (a_te .. L) side at chordwise mu fraction c."""
+    P_le, _ = loop.at(0.0)
+    P_te, _ = loop.at(loop.a_te)
+    m = P_le[0, 0] + c * (P_te[0, 0] - P_le[0, 0])
+    a = np.linspace(0, loop.a_te, 2000) if side == "lower" else np.linspace(loop.a_te, loop.L, 2000)
+    mu = loop.at(a)[0][:, 0]
+    if side == "upper":
+        a, mu = a[::-1], mu[::-1]                 # make mu increasing from LE to TE
+    mu = np.maximum.accumulate(mu)
+    return float(np.interp(m, mu, a))
+
+
+def _grid_min_sj(X):
+    A, B, C, D = X[:, :-1], np.roll(X, -1, 0)[:, :-1], np.roll(X, -1, 0)[:, 1:], X[:, 1:]
+    out = np.inf
+    for p, q, r in ((A, B, D), (B, C, A), (C, D, B), (D, A, C)):
+        u, w = q - p, r - p
+        cr = u[..., 0] * w[..., 1] - u[..., 1] * w[..., 0]
+        out = np.minimum(out, cr / np.maximum(np.linalg.norm(u, axis=-1) * np.linalg.norm(w, axis=-1), 1e-300))
+    return out
+
+
+def grid_quality(X):
+    """Min corner scaled Jacobian of a periodic structured grid, sign-corrected by the majority orientation."""
+    J = _grid_min_sj(X)
+    return float((J * np.sign(np.median(J))).min())
+
+
+def grid_quality_open(X):
+    J = _grid_min_sj(X)[:-1]
+    return float((J * np.sign(np.median(J))).min())
+
+
+def winslow(X, fixed, iters=3000, omega=0.3, laplace_iters=500, lam=0.02, check=50, patience=20, periodic=True,
+            keep_best=True):
+    """Winslow (inverse Laplace) smoothing of a structured grid X (ni, nj, 2), periodic in i, rows j = 0 and
+    j = nj - 1 fixed (plus ``fixed`` mask). Jacobi iteration with relaxation; a few hundred Laplace iterations
+    first (stable, untangles straight-line guesses), a small Laplace share ``lam`` against odd-even modes. The
+    grid with the best min scaled Jacobian seen (checked every ``check`` iterations) is returned; the
+    iteration stops when it has not improved ``patience`` checks in a row."""
+    X = X.copy()
+    free = ~fixed
+    free[:, 0] = free[:, -1] = False
+    if not periodic:
+        free[0] = free[-1] = False
+    best, best_q, stall = X.copy(), -np.inf, 0
+    for it in range(iters):
+        E, W = np.roll(X, -1, 0), np.roll(X, 1, 0)
+        xi = 0.5 * (E - W)
+        eta = np.zeros_like(X)
+        eta[:, 1:-1] = 0.5 * (X[:, 2:] - X[:, :-2])
+        N = np.zeros_like(X); S = np.zeros_like(X)
+        N[:, :-1] = X[:, 1:]; S[:, 1:] = X[:, :-1]
+        lap = 0.25 * (E + W + N + S)
+        if it < laplace_iters:
+            new = lap
+        else:
+            a = (eta ** 2).sum(-1)
+            g = (xi ** 2).sum(-1)
+            b = (xi * eta).sum(-1)
+            NE, NW = np.roll(N, -1, 0), np.roll(N, 1, 0)
+            SE, SW = np.roll(S, -1, 0), np.roll(S, 1, 0)
+            win = (a[..., None] * (E + W) + g[..., None] * (N + S) - 0.5 * b[..., None] * (NE - NW - SE + SW)) \
+                / np.maximum(2 * (a + g), 1e-300)[..., None]
+            new = (1 - lam) * win + lam * lap
+        X[free] += omega * (new - X)[free]
+        if not np.isfinite(X).all():
+            break
+        if it >= laplace_iters and (it - laplace_iters) % check == 0:
+            q = grid_quality(X) if periodic else grid_quality_open(X)
+            if q > best_q + 1e-6:
+                best, best_q, stall = X.copy(), q, 0
+            else:
+                stall += 1
+                if stall >= patience:
+                    break
+    return (best if keep_best else X), it
+
+
+def _wall_normal_blend(X, loop, ba, frac):
+    """Near the blade the j-lines follow the (smoothed) wall normals: node j of line i moves towards
+    blade point + normal x (arc length of the line up to j), fully for j <= frac nr, fading out by 2 frac nr.
+    At a sharp trailing edge the smoothed normal is the bisector, so the j-line leaves the edge straight."""
+    nr = X.shape[1] - 1
+    n = loop.normal(ba)
+    for _ in range(3):
+        n = np.roll(n, 1, 0) + 2 * n + np.roll(n, -1, 0)
+        n /= np.linalg.norm(n, axis=1, keepdims=True)
+    s = np.concatenate([np.zeros((len(X), 1)), np.cumsum(np.linalg.norm(np.diff(X, axis=1), axis=2), axis=1)], 1)
+    Y = X[:, :1] + n[:, None, :] * s[..., None]
+    j = np.arange(nr + 1) / nr
+    w = np.clip((2 * frac - j) / frac, 0, 1)
+    w = w * w * (3 - 2 * w)
+    out = w[None, :, None] * Y + (1 - w[None, :, None]) * X
+    out[:, -1] = X[:, -1]
+    return out
+
+
+def build_o4_winslow(layer: Layer, cnt: Counts, *, c_le=0.08, c_te=0.92, w_curv=1.0, bl_first=0.0,
+                     iters=3000, wall_normal=0.25) -> Mesh2D:
+    """o4 topology as one structured O-grid (i around the blade, j from the blade to the outer loop), outer
+    loop = inlet, lower periodic, outlet, upper periodic with the four corners at the block vertices; interior by
+    Winslow's elliptic generator (no folding for a convex computational domain), then the wall-normal grading."""
+    loop = make_loop(layer)
+    P = abs(layer.pitch)
+    a_is_up = layer.pitch < 0
+    mu_out = layer.mu_out
+
+    def th_up(mu):
+        return layer.theta_a(mu) + (0.0 if a_is_up else layer.pitch)
+
+    L = loop.L
+    a_ll, a_lt = chord_vertex(loop, "lower", c_le), chord_vertex(loop, "lower", c_te)
+    a_ul, a_ut = chord_vertex(loop, "upper", c_le), chord_vertex(loop, "upper", c_te)
+    segs = [("le", a_ul, a_ll + L, cnt.n_le), ("lower", a_ll, a_lt, cnt.n_side),
+            ("te", a_lt, a_ut, cnt.n_te), ("upper", a_ut, a_ul, cnt.n_side)]
+    ba = [blade_distribution(loop, a0, a1, n, w_curv)[:-1] for _, a0, a1, n, in segs]
+    ba_all = np.mod(np.concatenate(ba), L)
+    B = loop.at(ba_all)[0]
+    # outer loop, same segment counts
+    Cu_l, Cl_l = np.array([0.0, th_up(0.0)]), np.array([0.0, th_up(0.0) - P])
+    Cu_t, Cl_t = np.array([mu_out, th_up(mu_out)]), np.array([mu_out, th_up(mu_out) - P])
+    seg_pts = [loop.at(np.mod(b, L))[0] for b in ba]
+
+    def blend(Pts, n):
+        c = _cum(np.vstack([Pts, Pts[-1:]]))[: n + 1] if False else None
+        u = np.linspace(0, 1, n + 1)
+        return u
+    # periodic distribution: mu from the mean of the normalised blade side positions, blended with uniform
+    def norm_arc(pts_full):
+        c = _cum(pts_full)
+        return c / c[-1]
+    low_full = loop.at(np.linspace(a_ll, a_lt, cnt.n_side + 1))[0]   # placeholder for shape
+    dl = norm_arc(loop.at(blade_distribution(loop, a_ll, a_lt, cnt.n_side, w_curv))[0])
+    du = norm_arc(loop.at(blade_distribution(loop, a_ut, a_ul if a_ul > a_ut else a_ul + L, cnt.n_side, w_curv))[0])[::-1]
+    du = 1 - du
+    dside = 0.5 * (0.5 * (dl + du)) + 0.5 * np.linspace(0, 1, cnt.n_side + 1)
+    dle = np.linspace(0, 1, cnt.n_le + 1)
+    dte = np.linspace(0, 1, cnt.n_te + 1)
+    inlet = _line(Cu_l, Cl_l, dle)[:-1]
+    m = dside * mu_out
+    low = np.c_[m, th_up(m) - P][:-1]
+    outlet = _line(Cl_t, Cu_t, dte)[:-1]
+    up = np.c_[m, th_up(m)][::-1][:-1]
+    O = np.vstack([inlet, low, outlet, up])
+    nr = cnt.n_r
+    eta = np.linspace(0, 1, nr + 1)
+    X0 = B[:, None, :] * (1 - eta)[None, :, None] + O[:, None, :] * eta[None, :, None]
+    X, its = winslow(X0, np.zeros(X0.shape[:2], bool), iters=iters)
+    if bl_first > 0:
+        d = one_sided(nr, bl_first)
+        for i in range(len(X)):
+            c = _cum(X[i])
+            sp = CubicSpline(c / c[-1], X[i], axis=0)
+            X[i, 1:-1] = sp(d[1:-1])
+    if wall_normal:
+        X = _wall_normal_blend(X, loop, ba_all, wall_normal)
+    ni = len(X)
+    ids = np.arange(ni * (nr + 1)).reshape(ni, nr + 1)
+    blocks, start = [], 0
+    for (name, _, _, n) in segs:
+        I = ids[np.arange(start, start + n + 1) % ni]
+        blocks.append((name, I))
+        start += n
+    Xf = X.reshape(-1, 2)
+    kind = np.zeros(len(Xf), np.int64)
+    kind[ids[:, 0]] = 1
+    blade_a = np.full(len(Xf), np.nan)
+    blade_a[ids[:, 0]] = ba_all
+    partner = np.full(len(Xf), -1)
+    mesh = Mesh2D(Xf, blocks, kind, blade_a, partner)
+    mesh.info.update(loop=loop, winslow_iters=its, a_vertices=dict(ul=a_ul, ll=a_ll, lt=a_lt, ut=a_ut))
+    return mesh
+
+
+# ------------------------------------------------------------------------------------------- c5: C-grid + wake
+def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, iters=5000, n_cut=None,
+             tan0=1.0, outer_uniform=1.0, X_init=None, warm_iters=400) -> Mesh2D:
+    """C-grid around the blade with a wake cut from the trailing edge to the outlet: five blocks (two wake
+    blocks, lower side, LE cap, upper side). The trailing edge is a block vertex with four cells around it, so a
+    sharp (or blunt) trailing edge is meshed without the ~180 degree cells an O-grid needs there. One structured
+    grid: i from the outlet (lower half) along the cut to the TE, around the blade (lower side, LE, upper side)
+    back to the TE and along the cut to the outlet (upper half); j from blade/cut to the outer loop (lower
+    periodic, inlet, upper periodic). Winslow interior, cut and outer nodes fixed."""
+    loop = make_loop(layer)
+    P = abs(layer.pitch)
+    a_is_up = layer.pitch < 0
+    mu_out = layer.mu_out
+    n_cut = n_cut or cnt.n_te
+
+    def th_up(mu):
+        return layer.theta_a(mu) + (0.0 if a_is_up else layer.pitch)
+
+    L, a_te = loop.L, loop.a_te
+    T = loop.at(a_te)[0][0]
+    a_ll, a_ul = chord_vertex(loop, "lower", c_le), chord_vertex(loop, "upper", c_le)
+    # blade nodes: TE -> lower side (backwards in a) -> LE cap -> upper side -> TE  (clockwise in a)
+    b_low = blade_distribution(loop, a_ll, a_te, cnt.n_side, w_curv)[::-1]          # TE .. ll
+    b_le = blade_distribution(loop, a_ul - L, a_ll, cnt.n_le, w_curv)[::-1]         # ll .. ul (through LE)
+    b_up = blade_distribution(loop, a_te, a_ul, cnt.n_side, w_curv)[::-1]           # ul .. TE
+    ba = np.mod(np.concatenate([b_low[:-1], b_le[:-1], b_up]), L)
+    B = loop.at(ba)[0]
+    # wake cut: Hermite from the TE (bisector direction) to W on the outlet
+    # TE direction: minus the bisector of the chords to the blade points a little before/after the TE (robust
+    # for sharp, blunt and round trailing edges; a central difference degenerates at a sharp tip)
+    hh = 0.01 * L
+    pm, pp = loop.at(np.array([a_te - hh, a_te + hh]))[0]
+    d0 = -((pm - T) / np.linalg.norm(pm - T) + (pp - T) / np.linalg.norm(pp - T))
+    if np.linalg.norm(d0) < 1e-9:
+        d0 = loop.normal(np.array([a_te]))[0]
+    d0 /= np.linalg.norm(d0)
+    th_lo_out, th_up_out = th_up(mu_out) - P, th_up(mu_out)
+    thW = 0.5 * (th_lo_out + th_up_out)        # the outlet middle: periodic sides are mean line +- half pitch
+    W = np.array([mu_out, thW])
+    D = np.linalg.norm(W - T)
+    h_te = np.linalg.norm(B[1] - B[0])
+    tt = one_sided(n_cut, min(h_te / D, 0.5 / n_cut))
+    H = np.c_[2 * tt**3 - 3 * tt**2 + 1, tt**3 - 2 * tt**2 + tt, -2 * tt**3 + 3 * tt**2, tt**3 - tt**2]
+    cut = H[:, :1] * T + H[:, 1:2] * d0 * (tan0 * D) + H[:, 2:3] * W + H[:, 3:4] * np.array([1.0, 0.0]) * D  # TE .. W
+    S0 = np.vstack([cut[::-1][:-1], B, cut[1:]])                                     # j = 0 row
+    # outer row: Cl_t -> (low) Pl_t -> Cl_l -> (inlet) Cu_l -> (up) Pu_t -> Cu_t
+    mu_t = T[0]
+    ccut = _cum(cut) / _cum(cut)[-1]
+    ccut = (1 - outer_uniform) * ccut + outer_uniform * np.linspace(0, 1, len(ccut))
+    m_wake = mu_t + ccut[::-1] * (mu_out - mu_t)                                    # mu_out .. mu_t
+    mlow = loop.at(b_low)[0][:, 0]
+    mup = loop.at(b_up)[0][::-1][:, 0]
+    mu_ll = 0.5 * (mlow[-1] + mup[-1])
+    side = 0.5 * ((mlow - mlow[-1]) / (mlow[0] - mlow[-1]) + (mup - mup[-1]) / (mup[0] - mup[-1]))  # 1 .. 0
+    side = 0.5 * side + 0.5 * np.linspace(1, 0, cnt.n_side + 1)
+    m_side = side * mu_t                                                              # mu_t .. 0
+    low = np.r_[m_wake[:-1], m_side]
+    inlet = _line(np.array([0.0, th_up(0.0) - P]), np.array([0.0, th_up(0.0)]), np.linspace(0, 1, cnt.n_le + 1))
+    up = low[::-1]
+    O = np.vstack([np.c_[low, th_up(low) - P][:-1], inlet[:-1], np.c_[up, th_up(up)]])
+    nr = cnt.n_r
+    eta = np.linspace(0, 1, nr + 1)
+    X0 = S0[:, None, :] * (1 - eta)[None, :, None] + O[:, None, :] * eta[None, :, None]
+    if X_init is not None and X_init.shape == X0.shape:
+        # warm start from the previous layer (continuity in span): its interior moved with the boundary
+        # displacement, then a fixed number of Winslow sweeps (no early stop, so neighbouring layers agree)
+        D0, D1 = S0 - X_init[:, 0], O - X_init[:, -1]
+        Xw = X_init + D0[:, None] * (1 - eta)[None, :, None] + D1[:, None] * eta[None, :, None]
+        X, its = winslow(Xw, np.zeros(X0.shape[:2], bool), iters=warm_iters, laplace_iters=0, periodic=False,
+                         keep_best=False)
+        if not np.isfinite(X).all() or grid_quality_open(X) < min(0.5 * grid_quality_open(X_init), 0.05):
+            X, its = winslow(X0, np.zeros(X0.shape[:2], bool), iters=iters, periodic=False)   # cold fallback
+    else:
+        X, its = winslow(X0, np.zeros(X0.shape[:2], bool), iters=iters, periodic=False)
+    X_raw = X.copy()
+    if bl_first > 0:
+        d = one_sided(nr, bl_first)
+        for i in range(len(X)):
+            c = _cum(X[i])
+            sp = CubicSpline(c / c[-1], X[i], axis=0)
+            X[i, 1:-1] = sp(d[1:-1])
+    ni = len(X)
+    raw = np.arange(ni * (nr + 1)).reshape(ni, nr + 1)
+    # merge the two copies of the cut (and the TE): node (i, 0) == (ni - 1 - i, 0) for i < n_cut + 1
+    canon = raw.copy()
+    for i in range(n_cut + 1):
+        canon[ni - 1 - i, 0] = raw[i, 0]
+    uniq, inv = np.unique(canon.ravel(), return_inverse=True)
+    ids = inv.reshape(ni, nr + 1)
+    Xf = X.reshape(-1, 2)[uniq]
+    cuts = np.cumsum([0, n_cut, cnt.n_side, cnt.n_le, cnt.n_side, n_cut])
+    names = ["wake_lower", "lower", "le", "upper", "wake_upper"]
+    blocks = [(nm, ids[cuts[k]:cuts[k + 1] + 1]) for k, nm in enumerate(names)]
+    kind = np.zeros(len(Xf), np.int64)
+    blade_a = np.full(len(Xf), np.nan)
+    bi = ids[n_cut:n_cut + len(B), 0]
+    kind[bi] = 1
+    blade_a[bi] = ba
+    mesh = Mesh2D(Xf, blocks, kind, blade_a, np.full(len(Xf), -1))
+    mesh.info.update(loop=loop, winslow_iters=its, a_vertices=dict(ll=a_ll, ul=a_ul, te=a_te), X_raw=X_raw)
+    return mesh

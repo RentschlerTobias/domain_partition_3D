@@ -168,7 +168,17 @@ def identify_roles(cad: Cad) -> tuple[dict[str, list[int]], list[str]]:
         A = np.array([face_corner(cad, a, w, c) for w, c in keys])
         B = np.array([face_corner(cad, b, w, c) for w, c in keys])
         fits.append(rotation_from_corners(A, B))
-    k = int(np.argmin([f["rms"] for f in fits]))
+    # a periodic pair is related by a rotation (angle != 0, no shift along the axis); a translation (two
+    # congruent planar channel ends of an axial machine) does not count
+    size = float(np.ptp(np.vstack([cad.face_samples(f, 4) for f in sides]), axis=0).max())
+
+    def score(f):
+        shift = abs(float(np.dot(f["t"], f["axis"])))
+        bad = abs(f["angle"]) < 1e-6 or shift > 1e-6 * size
+        return f["rms"] + (1e30 if bad else 0.0)
+    k = int(np.argmin([score(f) for f in fits]))
+    if score(fits[k]) >= 1e30:
+        raise ValueError("passage: no side pair is related by a rotation about an axis (periodic pair)")
     pa, pb = pairs[k]
     inlet, outlet = pairs[1 - k]
     rot = fits[k]
@@ -267,22 +277,53 @@ class Meridional:
     outlet: CubicSpline
 
     def __post_init__(self):
+        from scipy.interpolate import RectBivariateSpline
+        from scipy.spatial import cKDTree
+
+        from hexdp.strategies.turbo.layout2d import grid_quality_open, winslow
+
         self.c00, self.c10 = self.hub(0.0), self.hub(1.0)
         self.c01, self.c11 = self.shroud(0.0), self.shroud(1.0)
+        # elliptic (Winslow) channel grid started from the TFI: a TFI of a strongly bent channel (radial ->
+        # axial runner) can fold near a corner; the smoothed grid is used when it is better
+        nt, ns = 161, 81
+        tg, sg = np.linspace(0, 1, nt), np.linspace(0, 1, ns)
+        T, S = np.meshgrid(tg, sg, indexing="ij")
+        G0 = self._tfi(T.ravel(), S.ravel()).reshape(nt, ns, 2)
+        q0 = grid_quality_open(G0)
+        G1, _ = winslow(G0, np.zeros((nt, ns), bool), iters=4000, periodic=False)
+        q1 = grid_quality_open(G1)
+        self.quality = {"tfi": q0, "elliptic": q1}
+        self.smoothed = q1 > q0 and q0 < 0.5
+        self._spl = None
+        if self.smoothed:
+            self._spl = [RectBivariateSpline(tg, sg, G1[..., c], kx=3, ky=3) for c in range(2)]
         n = 201
         self._t, self._s = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n), indexing="ij")
         self._G = self.zr(self._t.ravel(), self._s.ravel()).reshape(n, n, 2)
-        from scipy.spatial import cKDTree
         self._tree = cKDTree(self._G.reshape(-1, 2))
 
     def zr(self, t, s):
+        if self._spl is None:
+            return self._tfi(t, s)
+        t, s = np.atleast_1d(np.asarray(t, float)), np.atleast_1d(np.asarray(s, float))
+        return np.c_[self._spl[0].ev(t, s), self._spl[1].ev(t, s)]
+
+    def dzr(self, t, s):
+        if self._spl is None:
+            return self._dtfi(t, s)
+        t, s = np.atleast_1d(np.asarray(t, float)), np.atleast_1d(np.asarray(s, float))
+        return (np.c_[self._spl[0].ev(t, s, dx=1), self._spl[1].ev(t, s, dx=1)],
+                np.c_[self._spl[0].ev(t, s, dy=1), self._spl[1].ev(t, s, dy=1)])
+
+    def _tfi(self, t, s):
         t, s = np.atleast_1d(np.asarray(t, float)), np.atleast_1d(np.asarray(s, float))
         T, S = t[:, None], s[:, None]
         return ((1 - S) * self.hub(t) + S * self.shroud(t) + (1 - T) * self.inlet(s) + T * self.outlet(s)
                 - (1 - T) * (1 - S) * self.c00 - T * (1 - S) * self.c10 - (1 - T) * S * self.c01 - T * S * self.c11)
 
-    def dzr(self, t, s):
-        """(d/dt, d/ds) of zr."""
+    def _dtfi(self, t, s):
+        """(d/dt, d/ds) of the TFI."""
         t, s = np.atleast_1d(np.asarray(t, float)), np.atleast_1d(np.asarray(s, float))
         T, S = t[:, None], s[:, None]
         dt = ((1 - S) * self.hub(t, 1) + S * self.shroud(t, 1) - self.inlet(s) + self.outlet(s)
@@ -412,7 +453,7 @@ def analyse(cad: Cad, roles: dict[str, list[int]] | None = None) -> Passage:
     def trace(w, start):
         P = _orient(cad.curve_points(edges[("periodic_a", w)], 400), start)
         z, r, _ = ps.cyl(P)
-        return _arc_spline(np.c_[z, r])
+        return _arc_spline(_decimate(np.c_[z, r], 1.0 / 60))   # smooths CAD edge wiggles (seen: 0.4 % in r)
     ps.merid = Meridional(hub=trace("hub", Ca[0]), shroud=trace("shroud", Ca[2]),
                           inlet=trace("inlet", Ca[0]), outlet=trace("outlet", Ca[1]))
     # how far the channel walls are from surfaces of revolution with these traces
@@ -422,6 +463,20 @@ def analyse(cad: Cad, roles: dict[str, list[int]] | None = None) -> Passage:
         dev = np.abs(s - ss) if ss is not None else np.abs(t - tt)
         ps.wall_dev[w] = float(dev.max())
     return ps
+
+
+def _decimate(P, frac):
+    """Drop polyline points closer than frac x length to the last kept one: a periodic curve that runs almost
+    circumferentially projects to clustered, noisy meridional points, which a spline would turn into wiggles."""
+    L = float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
+    keep = [0]
+    for i in range(1, len(P) - 1):
+        if np.linalg.norm(P[i] - P[keep[-1]]) >= frac * L:
+            keep.append(i)
+    if np.linalg.norm(P[-1] - P[keep[-1]]) < 0.5 * frac * L and len(keep) > 1:
+        keep.pop()
+    keep.append(len(P) - 1)
+    return P[keep]
 
 
 def _resample(P, n):
@@ -472,12 +527,14 @@ def _uv(fg: FaceGrid, al, sp):
     return np.c_[sp, al] if fg.swap else np.c_[al, sp]
 
 
-def section(cad: Cad, ps: Passage, fg: FaceGrid, s_level: float, n_along=None, iters=8):
-    """Points of face fg on the layer s = s_level: one per along-parameter value (fg.U, or n_along values),
-    exact on the carrier (secant refinement of the span parameter). Returns (along params, span params, xyz)."""
-    U = fg.U if n_along is None else np.linspace(fg.U[0], fg.U[-1], n_along)
+def section(cad: Cad, ps: Passage, fg: FaceGrid, s_level: float, n_along=None, iters=8, U=None):
+    """Points of face fg on the layer s = s_level: one per along-parameter value (fg.U, n_along values or the
+    given U), exact on the carrier (secant refinement of the span parameter). Returns (along params, span
+    params, xyz)."""
+    if U is None:
+        U = fg.U if n_along is None else np.linspace(fg.U[0], fg.U[-1], n_along)
     # initial span parameter by linear interpolation of the sampled s per column
-    Sg = fg.S if n_along is None else np.array([np.interp(U, fg.U, fg.S[:, j]) for j in range(fg.S.shape[1])]).T
+    Sg = np.array([np.interp(U, fg.U, fg.S[:, j]) for j in range(fg.S.shape[1])]).T
     V0 = np.empty(len(U))
     for i in range(len(U)):
         col = Sg[i]
@@ -485,14 +542,18 @@ def section(cad: Cad, ps: Passage, fg: FaceGrid, s_level: float, n_along=None, i
         V0[i] = np.interp(s_level, col[order], fg.V[order], left=np.nan, right=np.nan)
         if np.isnan(V0[i]):                      # beyond the sampled range: linear extrapolation from the end
             j = (0, 1) if abs(col[0] - s_level) < abs(col[-1] - s_level) else (-2, -1)
-            V0[i] = fg.V[j[0]] + (s_level - col[j[0]]) * (fg.V[j[1]] - fg.V[j[0]]) / (col[j[1]] - col[j[0]])
+            dc = col[j[1]] - col[j[0]]
+            V0[i] = fg.V[j[0]] + (s_level - col[j[0]]) * (fg.V[j[1]] - fg.V[j[0]]) / (dc if abs(dc) > 1e-12 else 1e-12)
+            if not np.isfinite(V0[i]):
+                V0[i] = fg.V[0] if abs(col[0] - s_level) < abs(col[-1] - s_level) else fg.V[-1]
     v = V0.copy()
     h = 1e-4 * (fg.V[-1] - fg.V[0])
     for _ in range(iters):
         _, s0, _ = ps.tst(cad.face_value(fg.face, _uv(fg, U, v)))
         _, s1, _ = ps.tst(cad.face_value(fg.face, _uv(fg, U, v + h)))
         ds = (s1 - s0) / h
-        step = (s_level - s0) / np.where(abs(ds) < 1e-300, 1e-300, ds)
+        step = (s_level - s0) / np.where(abs(ds) < 1e-12, 1e-12, ds)
+        step = np.clip(np.nan_to_num(step), -0.25 * (fg.V[-1] - fg.V[0]), 0.25 * (fg.V[-1] - fg.V[0]))
         v = v + step
         if np.abs(s0 - s_level).max() < 1e-12:
             break

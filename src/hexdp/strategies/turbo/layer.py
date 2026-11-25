@@ -52,6 +52,11 @@ def make_layer(cad: Cad, ps: Passage, blade_grid: FaceGrid, pa_grid: FaceGrid, s
         return np.c_[np.interp(tt, t, mu, left=None, right=None) + _extrap(tt, t, mu), th]
 
     U, V, X = section(cad, ps, blade_grid, s, n_along=n_blade)
+    # second pass: along-parameter values equidistributed in arc length (resolves round LE/TE)
+    c = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(X, axis=0), axis=1))]
+    U2 = np.interp(np.linspace(0, c[-1], n_blade), c, U)
+    U2[0], U2[-1] = U[0], U[-1]
+    U, V, X = section(cad, ps, blade_grid, s, U=U2)
     if blade_grid.periodic:            # drop the repeated seam point
         U, V, X = U[:-1], V[:-1], X[:-1]
     B = to_mu_theta(X)

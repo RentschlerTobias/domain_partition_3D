@@ -36,6 +36,7 @@ sweep = "hexdp.strategies.sweep.plugin:SweepStrategy"
 cgrid = "hexdp.strategies.sweep.plugin:CGridStrategy"
 composite = "hexdp.strategies.composite.plugin:CompositeStrategy"
 polycube = "hexdp.strategies.polycube.plugin:PolycubeStrategy"
+turbo_passage = "hexdp.strategies.turbo.plugin:TurboPassageStrategy"
 
 [project.entry-points."hexdp.ops"]
 block_collapse = "hexdp.ops.plugins:BlockCollapseOp"

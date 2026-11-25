@@ -154,8 +154,9 @@ def abstract(loop: Loop, hyst=10.0, sharp=60.0, snap=0.04):
             edges.append(dict(i0=k, D=Dn, turn_in=Dn - D))
             D = Dn
             continue
-        if abs(Acont[m] - D) > 45 + hyst and arc[next_pin[m]] - arc[m] <= reach and next_pin[m] < n:
-            continue                                # the next pin is close: it takes this turn
+        if abs(Acont[m] - D) > 45 + hyst and arc[next_pin[m]] - arc[m] <= reach and (next_pin[m] < n or not artificial):
+            continue                                # the next pin is close: it takes this turn (the start pin, too:
+                                                    # a corner just before it would be a 1-sample parameter edge)
         dev = Acont[m] - D
         while abs(dev) > 45 + hyst:                 # virtual corner(s): at the 45 deg crossing before point k
             sgn = np.sign(dev)

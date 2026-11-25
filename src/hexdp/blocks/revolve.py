@@ -28,19 +28,16 @@ class RevolveFill:
         "r_bore": ParamSpec(0.0, "bore radius (0 = full solid with a core)", unit="m", lower=0),
         "nr": ParamSpec(6, "cells from the surface to the bore / core", lower=1),
         "a_core": ParamSpec(0.45, "core rectangle half diagonal / R (full solid only)", lower=0.1, upper=0.9),
-        "core_corners": ParamSpec("auto", "core corner angles: 'square' (90 deg apart, balanced band columns), 'band' "
-                                  "(the angles of the band's corner columns: a quad inscribed in the circle), 'auto' "
-                                  "(band when the columns are more than 25 deg off a square)"),
         "prefix": ParamSpec("hub", "boundary name prefix"),
     }
 
     def run(self, inputs, params, ctx=None):
         band = next(v for v in inputs.values() if isinstance(v, dict) and v.get("kind") == "band")
         return revolve_fill(band, r_bore=params["r_bore"], nr=params["nr"], a_core=params["a_core"],
-                            core_corners=params["core_corners"], prefix=params["prefix"])
+                            prefix=params["prefix"])
 
 
-def revolve_fill(band, r_bore=0.0, nr=6, a_core=0.45, prefix="hub", core_corners="auto"):
+def revolve_fill(band, r_bore=0.0, nr=6, a_core=0.45, prefix="hub"):
     m, R, C = band["mesh"], band["r"], band["columns"]
     oi, oj, G2 = m.oi, m.oj, band["G2"]
     NI, NJ = G2.shape[0], G2.shape[1] - 1
@@ -87,22 +84,14 @@ def revolve_fill(band, r_bore=0.0, nr=6, a_core=0.45, prefix="hub", core_corners
         for J in range(NJ + 1):
             Sj = np.array([pts[i] for i in G2[:, J]])
             ang = np.arctan2(Sj[:, 1], Sj[:, 0])
-            ca = np.unwrap([ang[int(oi[(off + start[k]) % C])] for k in range(4)])
-            d = [ca[k] - np.radians(-135 + 90 * k) for k in range(4)]
+            d = [ang[int(oi[(off + start[k]) % C])] - np.radians(-135 + 90 * k) for k in range(4)]
             theta = float(np.angle(np.mean(np.exp(1j * np.array(d)))))
             c, s = np.cos(theta), np.sin(theta)
             zc = Sj[:, 2].mean()
-            use_band = core_corners == "band" or (core_corners == "auto"
-                                                  and np.degrees(np.abs(np.angle(np.exp(1j * (np.array(d) - theta))))).max() > 25)
-            Qc = [a_core * R * np.array([np.cos(a_), np.sin(a_), 0.0]) + [0, 0, zc] for a_ in ca]
             for I in range(NI):
                 p, qq = per_pq[(I - base) % NI]
                 u, v = -half + 2 * half * p / sA, -half + 2 * half * qq / sB
-                if use_band:
-                    fu, fv = p / sA, qq / sB
-                    B = (1 - fu) * (1 - fv) * Qc[0] + fu * (1 - fv) * Qc[1] + fu * fv * Qc[2] + (1 - fu) * fv * Qc[3]
-                else:
-                    B = np.array([c * u - s * v, s * u + c * v, zc])
+                B = np.array([c * u - s * v, s * u + c * v, zc])
                 RING[I, 0, J] = G2[I, J]
                 for k in range(1, nr + 1):
                     t = k / nr

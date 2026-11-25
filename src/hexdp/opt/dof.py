@@ -133,11 +133,13 @@ class BlockModel:
 
     def __init__(self, bs, feature_angle: float = 30.0, refine_edges: int = 8, refine_faces: int = 3,
                  move_surface_vertices: bool = True, bubble: bool = True, surfaces: dict | None = None,
+                 max_samples: int = 40000,
                  verbose: bool = False):
         if not bs.grids:
             raise ValueError("block_opt needs a filled block structure (fine grids)")
         t0 = time.time()
         self.bs = bs
+        self.max_samples = int(max_samples)
         self.P0 = np.asarray(bs.fine_points, float)
         self.grids = [np.asarray(G) for G in bs.grids]
         self.H = np.vstack([grid_cells(G) for G in self.grids])
@@ -577,9 +579,16 @@ class BlockModel:
             if f["boundary"]:
                 F = f["ids"]
                 q.append(np.stack([F[:-1, :-1], F[1:, :-1], F[1:, 1:], F[:-1, 1:]], -1).reshape(-1, 4))
-                qt.append(np.full(len(q[-1]), self.tag_index[f["tag"]]))
-        self.bquads = torch.as_tensor(np.concatenate(q))
-        self.bquad_tag = np.concatenate(qt)
+                # segment midpoints too (as degenerate quads a, b, a, b): the sagitta of a long cell edge
+                a_, b_ = F[:-1, :].ravel(), F[1:, :].ravel()
+                c_, d_ = F[:, :-1].ravel(), F[:, 1:].ravel()
+                q.append(np.stack([np.r_[a_, c_], np.r_[b_, d_], np.r_[a_, c_], np.r_[b_, d_]], -1))
+                qt.append(np.full(len(q[-2]) + len(q[-1]), self.tag_index[f["tag"]]))
+        Q = np.concatenate(q)
+        _, keep = np.unique(np.sort(Q, 1), axis=0, return_index=True)     # shared segments once
+        keep = np.sort(keep)
+        self.bquads = torch.as_tensor(Q[keep])
+        self.bquad_tag = np.concatenate(qt)[keep]
         self.Rq = self.Nq = None
         self.proj_rows = torch.as_tensor(np.flatnonzero(stage >= 0))
         # local size per fine node: longest start edge at it (a narrow strip must not freeze its neighbours)
@@ -591,6 +600,26 @@ class BlockModel:
             np.maximum.at(h, self.H[:, b], l_)
         self.h_node = torch.as_tensor(np.maximum(h, 1e-12 * self.scale), dtype=DT)
         self.chord0 = self.chord_error(torch.as_tensor(self.P0), exact=True)
+        # surface -> mesh: sample points of every reference surface and the boundary triangles of its tag
+        bt, btt = [], []
+        for f in self.faces:
+            if f["boundary"]:
+                F = f["ids"]
+                p00, p10, p11, p01 = F[:-1, :-1].ravel(), F[1:, :-1].ravel(), F[1:, 1:].ravel(), F[:-1, 1:].ravel()
+                bt.append(np.r_[np.stack([p00, p10, p11], 1), np.stack([p00, p11, p01], 1)])
+                btt.append(np.full(len(bt[-1]), self.tag_index[f["tag"]]))
+        self.btri, self.btri_tag = np.concatenate(bt), np.concatenate(btt)
+        ss, st_ = [], []
+        n_all = sum(len(S.ts.A) for S in self.surf.values())
+        stride = max(1, n_all // self.max_samples)
+        for t, S in self.surf.items():
+            X = np.unique(S.ts.A[::stride], axis=0)
+            ss.append(X)
+            st_.append(np.full(len(X), self.tag_index[t]))
+        self.samp, self.samp_tag = np.concatenate(ss), np.concatenate(st_)
+        self.samp_t = torch.as_tensor(self.samp, dtype=DT)
+        self.samp_ids = self.samp_w = None
+        self.samp_d0 = self.project_samples(self.P0)
 
     # ---------------------------------------------------------- dofs
     def _init_dofs(self):
@@ -663,14 +692,15 @@ class BlockModel:
     def state(self):
         c = lambda t: None if t is None else t.clone()  # noqa: E731
         return ([x.detach().clone() for x in (self.xv, self.xs, self.xe, self.xg)], c(self.R), c(self.N),
-                c(getattr(self, "Y_r", None)), c(self.Rq), c(self.Nq))
+                c(getattr(self, "Y_r", None)), c(self.Rq), c(self.Nq), c(self.samp_ids), c(self.samp_w), c(getattr(self, 'samp_n', None)))
 
     def set_state(self, st):
-        xs, R, N, Yr, Rq, Nq = st
+        xs, R, N, Yr, Rq, Nq, si, sw, sn = st
         with torch.no_grad():
             for x, y in zip((self.xv, self.xs, self.xe, self.xg), xs):
                 x.copy_(y)
         self.R, self.N, self.Y_r, self.Rq, self.Nq = R, N, Yr, Rq, Nq
+        self.samp_ids, self.samp_w, self.samp_n = si, sw, sn
 
     # ---------------------------------------------------------- fill
     def _dsigma(self):
@@ -748,6 +778,7 @@ class BlockModel:
                 if st == 3:
                     self.Y_r = self.fill()                 # the re-projected state (drift reference)
                     self.project_quads(self.Y_r)
+                    self.project_samples(self.Y_r)
                     continue
                 Y = self.fill().numpy()
                 sel = np.flatnonzero(self.pstage == st)
@@ -774,6 +805,47 @@ class BlockModel:
             ii = np.flatnonzero(self.bquad_tag == ti)
             R[ii], N[ii], _ = self.surf[self.tag_list[ti]].project(C[ii])
         self.Rq, self.Nq = torch.as_tensor(R), torch.as_tensor(N)
+
+    def project_samples(self, Y):
+        """Nearest point on the mesh boundary (triangles of the same tag) of every surface sample: stores
+        the triangle's node ids and barycentric weights; returns the distances."""
+        from hexdp.core.geometry import TriSurface
+        Yn = np.asarray(Y.detach().numpy() if torch.is_tensor(Y) else Y)
+        ids = np.zeros((len(self.samp), 3), np.int64)
+        w = np.zeros((len(self.samp), 3))
+        d = np.zeros(len(self.samp))
+        nrm = np.zeros((len(self.samp), 3))
+        for ti in np.unique(self.samp_tag):
+            si = np.flatnonzero(self.samp_tag == ti)
+            tri = self.btri[self.btri_tag == ti]
+            if not len(tri):
+                continue
+            A, B, C = Yn[tri[:, 0]], Yn[tri[:, 1]], Yn[tri[:, 2]]
+            ts = TriSurface(A, B, C, k=8)
+            R, dd, j = ts.project(self.samp[si], return_index=True)
+            # barycentric weights of the closest point
+            v0, v1, v2 = B[j] - A[j], C[j] - A[j], R - A[j]
+            d00, d01, d11 = (v0 * v0).sum(1), (v0 * v1).sum(1), (v1 * v1).sum(1)
+            d20, d21 = (v2 * v0).sum(1), (v2 * v1).sum(1)
+            den = np.where(np.abs(d00 * d11 - d01 * d01) > 1e-300, d00 * d11 - d01 * d01, 1e-300)
+            b1 = (d11 * d20 - d01 * d21) / den
+            b2 = (d00 * d21 - d01 * d20) / den
+            ids[si], w[si], d[si] = tri[j], np.stack([1 - b1 - b2, b1, b2], 1), dd
+            # direction of the distance (sample - closest point), or the triangle normal on the surface
+            dv = self.samp[si] - R
+            nt = np.cross(v0, v1)
+            nt /= np.maximum(np.linalg.norm(nt, axis=1, keepdims=True), 1e-300)
+            ln = np.linalg.norm(dv, axis=1, keepdims=True)
+            nrm[si] = np.where(ln > 1e-12 * self.scale, dv / np.maximum(ln, 1e-300), nt)
+        self.samp_ids, self.samp_w = torch.as_tensor(ids), torch.as_tensor(w, dtype=DT)
+        self.samp_n = torch.as_tensor(nrm, dtype=DT)
+        return torch.as_tensor(d, dtype=DT)
+
+    def sample_error(self, Y):
+        """Distance of every surface sample from the mesh boundary, linearised about the last projection:
+        the component along the frozen distance direction (sliding of the mesh along itself is free)."""
+        Q = (self.samp_w[..., None] * Y[self.samp_ids]).sum(1)
+        return ((self.samp_t - Q) * self.samp_n).sum(-1).abs()
 
     def chord_error(self, Y, exact=False):
         """Distance of every boundary quad centre from its surface: exact (projection) or linearised about

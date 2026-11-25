@@ -129,7 +129,7 @@ DEFAULTS = {
     "iterations": 300, "time_limit": 180.0, "reproject_every": 10, "sj_target": 0.3,
     "w_hinge": 10.0, "w_g1": 0.01, "untangle_metric": "mu2", "untangle_iterations": 300, "gamma": 0.5,
     "log_every": 10, "history": 20, "hausdorff_tol": 0.05, "w_hausdorff": 100.0,
-    "max_drift": 1.0,
+    "max_drift": 1.0, "adaptive_target": True, "min_drop": 0.02,
 }
 
 
@@ -193,6 +193,8 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     # chord error bound: the start's largest boundary-quad deviation from the surface, plus a tolerance
     chord_max = float(model.chord0.max()) * (1 + float(p["hausdorff_tol"]))
     chord_max = max(chord_max, 1e-9 * model.scale)
+    # surface -> mesh bound: the start's largest sample distance, plus the tolerance
+    samp_max = max(float(model.samp_d0.max()) * (1 + float(p["hausdorff_tol"])), 1e-9 * model.scale)
     log = []
 
     def get_x():
@@ -214,10 +216,12 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
             sj = tmop.scaled_jacobian(A)
             T = A @ Winv
             mu = tmop.metric(T, name, eps, gamma=p["gamma"])
-            loss = mu.mean() + p["w_hinge"] * (torch.relu(p["sj_target"] - sj) ** 2).sum()
+            loss = mu.mean() + p["w_hinge"] * (torch.relu(target["t"] - sj) ** 2).sum()
             if p["w_hausdorff"] > 0 and model.Rq is not None:
                 ch = model.chord_error(Y)
                 loss = loss + p["w_hausdorff"] * ((torch.relu(ch - chord_max) / chord_max) ** 2).sum()
+                se = model.sample_error(Y)
+                loss = loss + p["w_hausdorff"] * ((torch.relu(se - samp_max) / samp_max) ** 2).sum()
             if len(pairs):
                 ta, tb = Y[pairs[:, 1]] - Y[pairs[:, 0]], Y[pairs[:, 2]] - Y[pairs[:, 0]]
                 c = -(ta * tb).sum(-1) / (ta.norm(dim=-1) * tb.norm(dim=-1)).clamp(min=1e-300)
@@ -240,6 +244,14 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
 
     best = None
     it_total, n_back = 0, 0
+    # hinge target: just above the current weakest cells (a fixed target trades the minimum for many
+    # moderately weak cells), raised as the minimum rises, capped at sj_target
+    target = {"t": float(p["sj_target"])}
+
+    def retarget():
+        if p["adaptive_target"] and best is not None and best[0][0] == 0:
+            m = best[0][1]
+            target["t"] = float(min(p["sj_target"], max(2 * m + 0.02, m + 0.05)))
 
     def run_phase(name, eps_fn, iters, barrier, stop_untangled=False, tmax=None):
         nonlocal best, it_total, n_back
@@ -248,9 +260,15 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         last_rp = 0
         x = get_x()
         eps = eps_fn(None)
+        if best is not None and barrier:
+            retarget()
         info, g = objective(eps, name)
         if best is None or key(info) > best[0]:
             best = (key(info), model.state())
+        if barrier:
+            retarget()
+            info, g = objective(eps, name)
+        floor = (1 - p["min_drop"]) * info["min_sj"]
         for it in range(int(iters)):
             if time.time() - t_start > (tmax or p["time_limit"]):
                 break
@@ -265,6 +283,12 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 # only re-projected states are real (every boundary node on its surface): the best is taken here
                 if key(info) > best[0]:
                     best = (key(info), model.state())
+                if barrier:
+                    t_old = target["t"]
+                    retarget()
+                    if target["t"] != t_old:
+                        info, g = objective(eps, name)
+                    floor = (1 - p["min_drop"]) * min(best[0][1], info["min_sj"])
                 if barrier and not (np.isfinite(info["loss"]) and info["tau_min"] > 0):
                     # the projection tangled a cell (the tangent planes were too far off): back to the best
                     # state, re-project more often and allow less drift
@@ -283,7 +307,8 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 set_x(x + a_ * d)
                 new, g_new = objective(eps, name)
                 fin = (np.isfinite(new["loss"]) and (new["tau_min"] > 0 or not barrier)
-                       and (new["drift"] <= drift_max or not barrier))
+                       and (new["drift"] <= drift_max or not barrier)
+                       and (not barrier or new["min_sj"] >= floor))   # the minimum must not drop
                 if fin and new["loss"] <= info["loss"] + 1e-4 * a_ * float(d @ g):
                     ok = True
                     break
@@ -381,6 +406,21 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
         res["accepted"] = False                      # two-sided Hausdorff guard: keep the input
         res["rejected"] = f"Hausdorff {res['hausdorff']['ratio']:.3f} x the input"
     res["total_s"] = round(time.time() - t0, 2)
+    if not res["accepted"] and res["result"]["inverted"] == 0 and "rejected" in res:
+        # back off along the path start -> best until the Hausdorff guard holds
+        best = model.state()
+        for f in (0.75, 0.5, 0.3, 0.15):
+            st = ([f * x for x in best[0]],) + tuple(best[1:])
+            model.set_state(st)
+            model.reproject()
+            with torch.no_grad():
+                Yf = model.fill()
+            q = quality(Yf.numpy(), model.H)
+            hf = hausdorff(model, Yf)["max"] / max(h0["max"], 1e-300)
+            if q["inverted"] == 0 and q["min_sj"] > res["input"]["min_sj"] and hf <= 1.0 + float(p.get("hausdorff_max", 0.10)):
+                Y, res["accepted"], res["result"], res["backoff"] = Yf, True, q, f
+                res["hausdorff"]["after"], res["hausdorff"]["ratio"] = hf * h0["max"], hf
+                break
     out = model.to_structure(Y) if res["accepted"] else bs
     return out, res
 

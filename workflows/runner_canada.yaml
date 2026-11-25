@@ -4,12 +4,13 @@
 # the dtOO machine (ru_mechMesh / ruWithRounding_mechMesh), no dtOO meshing.
 #   hexdp run runner_canada.yaml --set sample=default       # ${HEXDP_DATA}/canada/<sample>/params.json
 #   hexdp batch runner_canada.yaml --each sample=s_00,s_01 --workspace runs
-parameters: {sample: default, r_bore: "0.0", fillet: "true", h: "0.04", blades: "4"}
+parameters: {sample: default, r_bore: "0.0", fillet: "true", h: "0.04", blades: "4", untangle: "5"}
 name: runner_canada_${sample}_n${blades}
 geometry: ${HEXDP_DATA}/canada/${sample}/params.json
 strategy:
   - name: composite
     params:
+      untangle: "${untangle}"
       steps:
         - {id: rotor, use: dtoo_rotor, params: {machine: canada_ru, fillet: "${fillet}", blades: "${blades}"}}
         - {id: hub_surface, use: band_layout, from: [rotor], params: {h: "${h}"}}

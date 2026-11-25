@@ -130,7 +130,7 @@ DEFAULTS = {
     "iterations": 300, "time_limit": 180.0, "reproject_every": 10, "sj_target": 0.3,
     "w_hinge": 10.0, "w_g1": 0.01, "untangle_metric": "mu2", "untangle_iterations": 300, "gamma": 0.5,
     "log_every": 10, "history": 20, "hausdorff_tol": 0.05, "w_hausdorff": 100.0,
-    "max_drift": 1.0, "adaptive_target": True, "min_drop": 0.02,
+    "max_drift": 1.0, "adaptive_target": True, "min_drop": 0.02, "hausdorff_max": 0.10, "w_samples": 0.0,
 }
 
 
@@ -222,7 +222,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 ch = model.chord_error(Y)
                 loss = loss + p["w_hausdorff"] * ((torch.relu(ch - chord_max) / chord_max) ** 2).sum()
                 se = model.sample_error(Y)
-                loss = loss + p["w_hausdorff"] * ((torch.relu(se - samp_max) / samp_max) ** 2).sum()
+                loss = loss + p["w_samples"] * ((torch.relu(se - samp_max) / samp_max) ** 2).sum()
             if len(pairs):
                 ta, tb = Y[pairs[:, 1]] - Y[pairs[:, 0]], Y[pairs[:, 2]] - Y[pairs[:, 0]]
                 c = -(ta * tb).sum(-1) / (ta.norm(dim=-1) * tb.norm(dim=-1)).clamp(min=1e-300)
@@ -444,6 +444,11 @@ class BlockOptOp:
         "time_limit": ParamSpec(180.0, "time limit", unit="s", lower=0),
         "sj_target": ParamSpec(0.3, "scaled Jacobian below which the hinge term acts", lower=0),
         "w_hinge": ParamSpec(10.0, "weight of the worst-cell hinge", lower=0),
+        "hausdorff_tol": ParamSpec(0.05, "allowed relative growth of the boundary chord / surface distance inside "
+                                   "the objective (per surface)", lower=0),
+        "w_samples": ParamSpec(0.0, "weight of the surface->mesh sample term (0 = off; the acceptance guard with "
+                               "back-off bounds the Hausdorff distance)", lower=0),
+        "hausdorff_max": ParamSpec(0.10, "acceptance: two-sided Hausdorff at most (1 + this) x the input", lower=0),
         "threads": ParamSpec(0, "torch threads (0 = the job's cores)", lower=0),
         "surfaces": ParamSpec("auto", "reference surfaces: auto (exact geometry left by the strategy, e.g. the "
                               "dtoo_rotor sampling, else the start boundary) or start", choices=("auto", "start")),

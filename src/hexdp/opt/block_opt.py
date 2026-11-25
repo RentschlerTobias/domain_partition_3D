@@ -11,6 +11,12 @@ through a vertex. Phases:
      chi(tau, eps) and the eps continuation of Garanzha et al. 2021;
   2. improve: the plain barrier function; a step that inverts a cell is undone and the step size halved.
 The best state (most valid, then highest min scaled Jacobian) is kept, never one worse than the start.
+Optional early stops: stall_iters (no min sJ gain > stall_tol) and stop_sj (target reached).
+
+mode 'local' (``run_local``): worst-k max-min rounds on the few dofs that enter the fill of the worst cells
+(found through the sparsity of the TFI operator, ``BlockModel.sources_of_cells``); every other dof is frozen
+and the nodes it alone determines stay bit-identical to the input. mode 'local_then_global': local rounds
+(half the time limit by default), then the global phases above with the rest.
 
 Op plugin ``block_opt`` (hexdp.ops): runs after any strategy that delivers fine grids; writes report.json
 (before / after: min / mean sJ, inverted cells, boundary deviation, runtime) into its workspace.
@@ -131,7 +137,17 @@ DEFAULTS = {
     "w_hinge": 10.0, "w_g1": 0.01, "untangle_metric": "mu2", "untangle_iterations": 300, "gamma": 0.5,
     "log_every": 10, "history": 20, "hausdorff_tol": 0.05, "w_hausdorff": 100.0,
     "max_drift": 1.0, "adaptive_target": True, "min_drop": 0.02, "hausdorff_max": 0.10, "w_samples": 0.0,
+    # mode: global (all dofs, TMOP mean + hinge), local (worst-k max-min on the dofs that influence the
+    # worst cells, rest frozen), local_then_global (local first, then global with the remaining time)
+    "mode": "global",
+    "stall_iters": 0, "stall_tol": 1e-3, "stop_sj": 0.0,          # early stops (0 = off)
+    "local_k": 8, "local_threshold": 0.0, "local_max_cells": 64, "local_ring": 0, "local_ring_max": 3,
+    "local_dofs": ("vertices", "edges", "grading"), "local_iters": 25, "local_betas": (100.0, 300.0, 1000.0, 3000.0),
+    "local_rounds": 200, "local_stall_rounds": 2, "local_tol": 1e-3, "local_floor": 0.0, "local_band": 1.0,
+    "w_local_mu": 0.01, "w_guard": 100.0, "local_time": 0.0,
 }
+
+MODES = ("global", "local", "local_then_global")
 
 
 class LBFGS:
@@ -168,16 +184,274 @@ class LBFGS:
         self.S, self.Yh = [], []
 
 
+def cell_sj(model, Y) -> torch.Tensor:
+    """Per fine cell the min corner scaled Jacobian."""
+    with torch.no_grad():
+        return tmop.scaled_jacobian(tmop.corner_jacobians(Y[model.Ht])).min(1).values
+
+
+def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace, verbose=True) -> dict:
+    """Worst-k max-min rounds. Each round: select the k worst cells (plus all below local_threshold, at
+    most local_max_cells), free the dofs that enter their fill (``sources_of_cells``, grown by local_ring
+    rings; vertices / curve slides / edge bends, gradings only if local_dofs has 'grading'), freeze the rest,
+    and maximise t with sJ >= t on the selected cells: soft-min (log-sum-exp) with beta continuation, L-BFGS
+    on the few free dofs, a backtracking line search that rejects tangled cells, a drift beyond max_drift
+    and any other affected cell falling below min(its start, max(global min, local_floor)). A small TMOP
+    term (w_local_mu) and the chord penalty as in the global mode. After the solve the moved boundary nodes
+    are re-projected (only them); the round is kept if the structure stays untangled, the global min does
+    not drop and the boundary chord error stays within the bound. No gain > local_tol: the ring grows (up to
+    local_ring_max); local_stall_rounds rounds without gain, the target stop_sj, local_rounds or the time
+    (local_time, else time_limit) stop. Returns the round log and the best state."""
+    H = model.Ht
+    tl = float(p["local_time"]) or float(p["time_limit"]) * (0.5 if p["mode"] == "local_then_global" else 1.0)
+    which = tuple(w for w in p["local_dofs"] if w in tuple(p["dofs"]))
+    with torch.no_grad():
+        Y = model.fill()
+    sjc = cell_sj(model, Y)
+    inv0 = int((sjc <= 0).sum())
+    ch_lim = float(model.chord0.max()) * 1.1 + 1e-12 * model.scale
+
+    def get_x():
+        return torch.cat([x.detach().reshape(-1) for x in params])
+
+    def set_x(v):
+        with torch.no_grad():
+            o = 0
+            for x, n in zip(params, sizes):
+                x.copy_(v[o:o + n].reshape(x.shape))
+                o += n
+
+    def drift(Yd):
+        pr = model.proj_rows
+        if model.Y_r is None or not len(pr):
+            return 0.0
+        return float(((Yd[pr] - model.Y_r[pr]).norm(dim=-1) / model.h_node[pr]).max())
+
+    best = ((-inv0, float(sjc.min())), model.state())
+    log, freed_all = [], set()
+    ring, stall, rounds = int(p["local_ring"]), 0, 0
+    reason = "rounds"
+    n_dofs = sum(sizes)
+    for rnd in range(int(p["local_rounds"])):
+        if time.time() - t_start > tl:
+            reason = "time limit"
+            break
+        gmin = float(sjc.min())
+        if float(p["stop_sj"]) > 0 and gmin >= float(p["stop_sj"]):
+            reason = f"target min sJ {p['stop_sj']} reached"
+            break
+        order = torch.argsort(sjc).numpy()
+        sel = order[:int(p["local_k"])]
+        if float(p["local_threshold"]) > 0:
+            below = order[sjc.numpy()[order] < float(p["local_threshold"])]
+            sel = np.unique(np.r_[sel, below[:int(p["local_max_cells"])]])
+        sel = np.asarray(sel[:max(int(p["local_max_cells"]), int(p["local_k"]))], np.int64)
+        verts, edges = model.sources_of_cells(sel, ring)
+        fv, fe, fs = model.free_dofs(verts, edges, which)
+        idx = torch.as_tensor(model.dof_masks(params, fv, fe, fs), dtype=torch.long)
+        amask = model.affected_nodes(fv, fe, fs)
+        aff = model.cells_of_nodes(amask)
+        in_aff = np.isin(aff, sel)
+        # soft-min set: the selected cells and every affected cell near the minimum (band); the others
+        # are guarded: they may not fall below min(start, max(global min + band, local_floor))
+        band = float(p["local_band"])
+        in_soft = in_aff | (sjc.numpy()[aff] < gmin + band)
+        rec = {"round": rnd, "ring": ring, "cells": len(sel), "soft_cells": int(in_soft.sum()), "dofs": int(len(idx)), "affected_cells": int(len(aff)),
+               "min_before": gmin}
+        if not len(idx) or not in_aff.any():
+            rec.update(accepted=False, gain=0.0, note="no free dof influences the worst cells")
+            log.append(rec)
+            stall += 1
+            if ring >= int(p["local_ring_max"]) or stall >= int(p["local_stall_rounds"]):
+                reason = "stall (worst cells not movable)"
+                break
+            ring += 1
+            continue
+        st0 = model.state()
+        model.reproject(rows=amask)                    # tangent planes of the nodes this round moves
+        Ha = H[torch.as_tensor(aff)]
+        Wa = Winv[torch.as_tensor(aff)]
+        sel_pos = torch.as_tensor(np.flatnonzero(in_soft))
+        oth_pos = torch.as_tensor(np.flatnonzero(~in_soft))
+        with torch.no_grad():
+            Y = model.fill()
+        sj_a0 = tmop.scaled_jacobian(tmop.corner_jacobians(Y[Ha])).min(1).values
+        c_oth = torch.minimum(sj_a0[oth_pos], torch.tensor(max(gmin + band, float(p["local_floor"])), dtype=DT))
+        c_scale = max(float(c_oth.min()) if len(oth_pos) else gmin, 1e-3)
+        gref = {"v": min(gmin, float(sj_a0.min()))}    # a re-projection may lower it a little
+        p_drift = {"v": float(p["max_drift"])}
+        xfull = get_x()
+
+        def obj(xs, beta, grad=True):
+            v = xfull.clone()
+            v[idx] = xs
+            set_x(v)
+            for x in params:
+                x.grad = None
+            with torch.set_grad_enabled(grad):
+                Yv = model.fill()
+                A = tmop.corner_jacobians(Yv[Ha])
+                sj = tmop.scaled_jacobian(A)
+                ss = sj[sel_pos].reshape(-1)
+                soft = -torch.logsumexp(-beta * ss, 0) / beta
+                loss = -soft
+                if len(oth_pos):
+                    cm = sj[oth_pos].min(1).values
+                    loss = loss + p["w_guard"] * ((torch.relu(c_oth - cm) / c_scale) ** 2).sum()
+                if p["w_local_mu"] > 0:
+                    mu = tmop.metric(A @ Wa, p["metric"], 0.0, gamma=p["gamma"])
+                    loss = loss + p["w_local_mu"] * mu.mean()
+                if p["w_hausdorff"] > 0 and model.Rq is not None:
+                    ch = model.chord_error(Yv)
+                    loss = loss + p["w_hausdorff"] * ((torch.relu(ch - chord_max) / chord_max) ** 2).sum()
+                if grad and torch.isfinite(loss):
+                    loss.backward()
+            g = None
+            if grad:
+                g = torch.cat([x.grad.reshape(-1) if x.grad is not None else torch.zeros(n, dtype=DT)
+                               for x, n in zip(params, sizes)])[idx]
+            sjd = sj.detach()
+            why = ""
+            if not bool(sjd.min() > 0) or not np.isfinite(float(loss.detach())):
+                why = "tangled"
+            elif len(oth_pos) and not bool((sjd[oth_pos].min(1).values >= c_oth - 1e-12).all()):
+                why = "guard"
+            elif float(sjd[sel_pos].min()) < gref["v"] - 1e-12:
+                why = "guard"                        # the region's minimum never drops below the global one
+            elif drift(Yv.detach()) > p_drift["v"]:
+                why = "drift"
+            return {"loss": float(loss.detach()), "ok": not why, "why": why,
+                    "min_sel": float(sjd[sel_pos].min()), "min_aff": float(sjd.min())}, g
+
+        xs = xfull[idx].clone()
+        n_it = 0
+        cnt = {"eval": 0, "tangled": 0, "guard": 0, "drift": 0, "armijo": 0, "reproject_fail": 0}
+        rp_every = int(p["reproject_every"])
+        good = None                                    # last re-projected valid state of this round
+        for beta in p["local_betas"]:
+            opt = LBFGS(min(int(p["history"]), 10))
+            a_last, drift_seen = 1.0, cnt["drift"]
+            info, g = obj(xs, float(beta))
+            if not info["ok"]:
+                break
+            last_rp = 0
+            for it in range(int(p["local_iters"])):
+                if time.time() - t_start > tl:
+                    break
+                if it - last_rp >= rp_every or (it and cnt["drift"] > drift_seen):
+                    # new tangent planes for the moved boundary nodes (the drift bound is relative to them)
+                    last_rp, drift_seen = it, cnt["drift"]
+                    v = xfull.clone()
+                    v[idx] = xs
+                    set_x(v)
+                    snap = (model.state(), xs.clone(), info, g)
+                    model.reproject(rows=amask)
+                    xs = get_x()[idx]
+                    new, g_new = obj(xs, float(beta))
+                    opt.reset()
+                    if not new["ok"] and new["why"] != "guard":
+                        # the projection tangled a cell: back, re-project more often, allow less drift
+                        cnt["reproject_fail"] += 1
+                        model.set_state(snap[0])
+                        xs, info, g = snap[1], snap[2], snap[3]
+                        rp_every, p_drift["v"] = max(2, rp_every // 2), max(0.05, p_drift["v"] / 2)
+                        if cnt["reproject_fail"] > 4:
+                            break
+                        continue
+                    gref["v"] = min(gref["v"], new["min_aff"])
+                    info, g = obj(xs, float(beta))
+                    good = (model.state(), xs.clone())
+                d = opt.direction(g)
+                if float(d @ g) >= 0:
+                    opt.reset()
+                    d = -g
+                # start at twice the last accepted step (the soft-min is nonsmooth: unit quasi-Newton
+                # steps overshoot by orders of magnitude and every halving costs a fill)
+                a_ = min(1.0, 2.0 * a_last) if opt.S else 0.05 / max(float(d.abs().max()), 1e-30)
+                done = False
+                for _ in range(12):
+                    new, g_new = obj(xs + a_ * d, float(beta))
+                    cnt["eval"] += 1
+                    if new["ok"] and new["loss"] <= info["loss"] + 1e-4 * a_ * float(d @ g):
+                        done = True
+                        break
+                    cnt[new["why"] or "armijo"] += 1
+                    a_ *= 0.5
+                if not done:
+                    break
+                opt.push(a_ * d, g_new - g)
+                xs, g, info = xs + a_ * d, g_new, new
+                a_last = a_ if opt.S else 1.0
+                n_it += 1
+        v = xfull.clone()
+        v[idx] = xs
+        set_x(v)
+        min_solve = obj(xs, 1.0, grad=False)[0]["min_aff"] if n_it else None
+        model.reproject(rows=amask)
+        with torch.no_grad():
+            Y = model.fill()
+        sjn = cell_sj(model, Y)
+        inv, gnew = int((sjn <= 0).sum()), float(sjn.min())
+        if (inv > inv0 or gnew < gmin) and good is not None:
+            model.set_state(good[0])                   # the final projection tangled: last good state
+            with torch.no_grad():
+                Y = model.fill()
+            sjn = cell_sj(model, Y)
+            inv, gnew = int((sjn <= 0).sum()), float(sjn.min())
+            cnt["fallback"] = 1
+        ch = float(model.chord_error(Y, exact=True).max())
+        ok = inv <= inv0 and gnew >= gmin - 1e-12 and ch <= max(ch_lim, 1e-9 * model.scale)
+        gain = gnew - gmin if ok else 0.0
+        rec.update(accepted=ok, gain=gain, min_after=gnew if ok else gmin, iterations=n_it, chord=ch, min_solve=min_solve, **cnt,
+                   t=round(time.time() - t_start, 1))
+        log.append(rec)
+        rounds += 1
+        if ok:
+            touched |= amask
+            sjc = sjn
+            freed_all |= set(idx.tolist())
+            if (-inv, gnew) > best[0]:
+                best = ((-inv, gnew), model.state())
+                trace.append((round(time.time() - t_start, 1), gnew)) if inv == 0 else None
+        else:
+            model.set_state(st0)
+        if verbose:
+            print(f"[block_opt] local {rnd:3d} ring {ring} cells {len(sel)}/{int(in_soft.sum())} dofs {len(idx)} affected {len(aff)} "
+                  f"min sJ {gmin:.4f} -> {rec['min_after']:.4f} {'ok' if ok else 'rejected'} (solve {min_solve}) it {n_it} {cnt} "
+                  f"t {time.time() - t_start:.0f}s", flush=True)
+        if gain > float(p["local_tol"]):
+            stall, ring = 0, int(p["local_ring"])
+        else:
+            stall += 1
+            ring = min(ring + 1, int(p["local_ring_max"]))
+            if stall >= int(p["local_stall_rounds"]):
+                reason = f"stall ({stall} rounds without min sJ gain > {p['local_tol']})"
+                break
+    return {"best": best, "log": log, "rounds": rounds, "stop": reason, "dofs_total": int(n_dofs),
+            "dofs_freed_max": int(max([r["dofs"] for r in log], default=0)), "dofs_freed_total": len(freed_all)}
+
+
 def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     p = {**DEFAULTS, **{k: v for k, v in kw.items() if v is not None}}
     t_start = time.time()
     H = model.Ht
-    model.reproject()
+    mode = str(p["mode"])
+    if mode not in MODES:
+        raise ValueError(f"mode '{mode}': expected one of {MODES}")
+    if mode == "global":
+        model.reproject()
+    else:
+        model.freeze_projection()                      # local: nothing moves until a local solve frees it
+    touched = np.ones(len(model.P0), bool) if mode == "global" else np.zeros(len(model.P0), bool)
+    stop = {"reason": "", "local_s": 0.0, "global_s": 0.0}
+    trace = []                                         # (t, min sJ) at every new best valid state
     with torch.no_grad():
         Y0 = model.fill()
         A0 = tmop.corner_jacobians(Y0[H])
     q_input = quality(model.P0, model.H)
     q_start = quality(Y0.numpy(), model.H)
+    if q_start["inverted"] == 0:
+        trace.append((0.0, q_start["min_sj"]))
     if p["w_mode"] == "init":
         L = tmop.lengths_init(A0)
     elif p["w_mode"] == "cube":
@@ -266,13 +540,25 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         info, g = objective(eps, name)
         if best is None or key(info) > best[0]:
             best = (key(info), model.state())
+            trace.append((round(time.time() - t_start, 1), best[0][1]) if best[0][0] == 0 else None)
         if barrier:
             retarget()
             info, g = objective(eps, name)
         floor = (1 - p["min_drop"]) * info["min_sj"]
+        gain_it, gain_val = 0, best[0][1]
         for it in range(int(iters)):
             if time.time() - t_start > (tmax or p["time_limit"]):
+                stop["reason"] = "time limit"
                 break
+            if barrier and best[0][0] == 0:
+                if best[0][1] > gain_val + float(p["stall_tol"]):
+                    gain_it, gain_val = it, best[0][1]
+                if int(p["stall_iters"]) > 0 and it - gain_it >= int(p["stall_iters"]):
+                    stop["reason"] = f"stall ({p['stall_iters']} iterations without min sJ gain > {p['stall_tol']})"
+                    break
+                if float(p["stop_sj"]) > 0 and best[0][1] >= float(p["stop_sj"]):
+                    stop["reason"] = f"target min sJ {p['stop_sj']} reached"
+                    break
             if stop_untangled and info["inverted"] == 0 and info["tau_min"] > 0:
                 break
             if it and it - last_rp >= every:
@@ -284,6 +570,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 # only re-projected states are real (every boundary node on its surface): the best is taken here
                 if key(info) > best[0]:
                     best = (key(info), model.state())
+                    trace.append((round(time.time() - t_start, 1), best[0][1]) if best[0][0] == 0 else None)
                 if barrier:
                     t_old = target["t"]
                     retarget()
@@ -339,9 +626,32 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         info, _ = objective(eps, name, grad=False)
         if key(info) > best[0]:
             best = (key(info), model.state())
+            trace.append((round(time.time() - t_start, 1), best[0][1]) if best[0][0] == 0 else None)
 
+    # ---------------- local mode: worst-k max-min on the dofs that influence the worst cells
+    local_rep = None
+    if mode != "global":
+        if q_start["inverted"] > 0:
+            # untangling needs the global phase; local only acts on valid structures
+            model.reproject()
+            touched[:] = True
+            mode_eff = "global"
+        else:
+            mode_eff = mode
+            t_l = time.time()
+            local_rep = run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace, verbose)
+            best = local_rep.pop("best")
+            stop["local_s"] = round(time.time() - t_l, 2)
+            stop["reason"] = local_rep["stop"]
+            model.set_state(best[1])
+            if mode == "local_then_global":
+                model.reproject()                          # the global phase needs every tangent plane
+                touched[:] = True
+    else:
+        mode_eff = "global"
+    t_g = time.time()
     # ---------------- phase 1: untangle (regularised barrier, eps continuation)
-    if q_start["inverted"] > 0:
+    if mode_eff == "global" and q_start["inverted"] > 0:
         state = {"eps": None}
 
         def eps_fn(info):
@@ -357,14 +667,24 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                   tmax=p["time_limit"] / 2)
         model.set_state(best[1])
     # ---------------- phase 2: improve (plain barrier)
-    if best is None or best[0][0] == 0:
-        run_phase(p["metric"], lambda info: 0.0, p["iterations"], barrier=True)
+    run_global = mode_eff == "global" or mode == "local_then_global"
+    if run_global and not (float(p["stop_sj"]) > 0 and best is not None and best[0][0] == 0
+                           and best[0][1] >= float(p["stop_sj"])):
+        if best is None or best[0][0] == 0:
+            run_phase(p["metric"], lambda info: 0.0, p["iterations"], barrier=True)
+    if run_global:
+        stop["global_s"] = round(time.time() - t_g, 2)
     model.set_state(best[1])
     with torch.no_grad():
         Y_lin = model.fill()
-    model.reproject()
+    if touched.all():
+        model.reproject()
+    elif touched.any():
+        model.reproject(rows=touched)
     with torch.no_grad():
         Y = model.fill()
+    if not touched.all():
+        Y = torch.where(torch.as_tensor(touched)[:, None], Y, torch.as_tensor(model.P0))   # frozen = input exactly
     q_end = quality(Y.numpy(), model.H)
     jump = np.linalg.norm((Y - Y_lin).numpy(), axis=1)
     q_end["reprojection_jump_max"] = float(jump.max())
@@ -380,7 +700,13 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         accepted = False                                  # Hausdorff guard (boundary chord error +10 %)
     return {"Y": Y if accepted else torch.as_tensor(model.P0), "accepted": bool(accepted), "input": q_input,
             "start_fill": q_start, "result": q_end, "iterations": it_total, "backtracks": n_back,
-            "time_s": round(time.time() - t_start, 2), "log": log,
+            "time_s": round(time.time() - t_start, 2), "log": log, "mode": mode,
+            "stop_reason": stop["reason"] or "iterations", "local_s": stop["local_s"], "global_s": stop["global_s"],
+            "touched_nodes": int(touched.sum()), "touched": touched, "trace": [t for t in trace if t],
+            "t_reach": {str(th): next((t[0] for t in trace if t and t[1] >= th), None) for th in (0.05, 0.08, 0.1)},
+            **({"rounds": local_rep["rounds"], "dofs_freed_max": local_rep["dofs_freed_max"],
+                "dofs_freed_total": local_rep["dofs_freed_total"], "dofs_total": local_rep["dofs_total"],
+                "local": local_rep["log"]} if local_rep else {"rounds": 0}),
             "params": {k: (list(v) if isinstance(v, tuple) else v) for k, v in p.items()}}
 
 
@@ -397,6 +723,7 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
                        move_surface_vertices="vertices" in tuple(p.get("dofs", DEFAULTS["dofs"])))
     res = optimise(model, verbose=verbose, **p)
     Y = res.pop("Y")
+    touched = res.pop("touched")
     res["boundary"] = boundary_deviation(model, Y)
     h0, h1 = hausdorff(model, model.P0), hausdorff(model, Y)
     res["hausdorff"] = {"before": h0["max"], "after": h1["max"], "ratio": h1["max"] / max(h0["max"], 1e-300),
@@ -413,9 +740,14 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
         for f in (0.75, 0.5, 0.3, 0.15):
             st = ([f * x for x in best[0]],) + tuple(best[1:])
             model.set_state(st)
-            model.reproject()
+            if touched.all():
+                model.reproject()
+            else:
+                model.reproject(rows=touched)
             with torch.no_grad():
                 Yf = model.fill()
+            if not touched.all():
+                Yf = torch.where(torch.as_tensor(touched)[:, None], Yf, torch.as_tensor(model.P0))
             q = quality(Yf.numpy(), model.H)
             hf = hausdorff(model, Yf)["max"] / max(h0["max"], 1e-300)
             if q["inverted"] == 0 and q["min_sj"] > res["input"]["min_sj"] and hf <= 1.0 + float(p.get("hausdorff_max", 0.10)):
@@ -449,6 +781,29 @@ class BlockOptOp:
         "w_samples": ParamSpec(0.0, "weight of the surface->mesh sample term (0 = off; the acceptance guard with "
                                "back-off bounds the Hausdorff distance)", lower=0),
         "hausdorff_max": ParamSpec(0.10, "acceptance: two-sided Hausdorff at most (1 + this) x the input", lower=0),
+        "mode": ParamSpec("global", "global: all dofs, TMOP mean + adaptive sJ hinge; local: worst-k max-min "
+                          "rounds on the dofs that influence the worst cells (rest frozen bit-identical); "
+                          "local_then_global: local first, then global with the remaining time", choices=MODES),
+        "stall_iters": ParamSpec(0, "global: stop after this many iterations without a min sJ gain > stall_tol "
+                                 "(0 = run to the time limit)", lower=0),
+        "stall_tol": ParamSpec(1e-3, "min sJ gain that counts as progress (global stall)", lower=0),
+        "stop_sj": ParamSpec(0.0, "stop as soon as min sJ reaches this (0 = off; local and global)", lower=0),
+        "local_k": ParamSpec(8, "local: worst cells selected per round", lower=1),
+        "local_threshold": ParamSpec(0.0, "local: also select every cell below this sJ (0 = off)", lower=0),
+        "local_max_cells": ParamSpec(64, "local: at most this many selected cells per round", lower=1),
+        "local_ring": ParamSpec(0, "local: rings of block entities freed around the influencing dofs", lower=0),
+        "local_ring_max": ParamSpec(3, "local: the ring grows up to this while a round gains nothing", lower=0),
+        "local_dofs": ParamSpec("vertices,edges,grading", "local: dof kinds freed (the grading of a sheet "
+                                "couples all its parallel edges: the affected region grows, but on BL-type worst "
+                                "cells it is the decisive dof; drop it for a strictly local solve)"),
+        "local_floor": ParamSpec(0.0, "local: cells outside the soft-min band may fall to max(global min + "
+                                 "band, this), never below their start", lower=0),
+        "local_band": ParamSpec(1.0, "local: affected cells below global min + band enter the soft-min (1 = all "
+                                "affected cells: max-min of the region), the rest is guarded", lower=0),
+        "local_stall_rounds": ParamSpec(2, "local: stop after this many rounds without a gain > local_tol", lower=1),
+        "local_tol": ParamSpec(1e-3, "local: min sJ gain per round that counts as progress", lower=0),
+        "local_time": ParamSpec(0.0, "local: time limit of the local part (0 = time_limit; local_then_global: "
+                                "half of it)", unit="s", lower=0),
         "threads": ParamSpec(0, "torch threads (0 = the job's cores)", lower=0),
         "surfaces": ParamSpec("auto", "reference surfaces: auto (exact geometry left by the strategy, e.g. the "
                               "dtoo_rotor sampling, else the start boundary) or start", choices=("auto", "start")),
@@ -461,14 +816,17 @@ class BlockOptOp:
 
     def apply(self, bs, geo, params, ctx):
         p = dict(params)
-        p["dofs"] = tuple(x.strip() for x in str(p["dofs"]).split(",") if x.strip())
+        for k in ("dofs", "local_dofs"):
+            if k in p and isinstance(p[k], str):
+                p[k] = tuple(x.strip() for x in str(p[k]).split(",") if x.strip())
         threads = int(p.pop("threads") or getattr(ctx, "cores", 0) or 0) or None
         out, rep = run(bs, p, verbose=True, threads=threads, workspace=ctx.workspace)
         rep.pop("log", None)
         (ctx.workspace / "block_opt_report.json").write_text(json.dumps(rep, indent=1, default=float))
         ctx.decide("block_opt", "accepted" if rep["accepted"] else "kept input",
-                   [f"min sJ {rep['input']['min_sj']:.4f} -> {rep['result']['min_sj']:.4f}, inverted "
-                    f"{rep['input']['inverted']} -> {rep['result']['inverted']}, {rep['time_s']} s"])
+                   [f"mode {rep['mode']}: min sJ {rep['input']['min_sj']:.4f} -> {rep['result']['min_sj']:.4f}, inverted "
+                    f"{rep['input']['inverted']} -> {rep['result']['inverted']}, {rep['time_s']} s, "
+                    f"stop: {rep['stop_reason']}"])
         return out
 
 

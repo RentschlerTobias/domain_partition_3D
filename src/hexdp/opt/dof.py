@@ -669,6 +669,7 @@ class BlockModel:
         self.sv_t = torch.as_tensor(self.sv)
         slot = {int(v): i for i, v in enumerate(self.free_v)}
         self.sv_slot = torch.as_tensor([slot[int(v)] for v in self.sv], dtype=torch.long)
+        self.slot_of_free = slot
         self.curve_v_t = torch.as_tensor(self.curve_v)
         self.free_e_t = torch.as_tensor(self.free_e)
         # feature curves, padded into one batch
@@ -782,13 +783,19 @@ class BlockModel:
             Z = Z.index_put((r,), Z[r] + corr)
         return _SpMM.apply(self.M_np, self.MT_np, Z)
 
-    def reproject(self, reset_vertices: bool = True):
+    def reproject(self, reset_vertices: bool = True, rows=None):
         """Closest points R and normals N on the surfaces for the current dofs, stage by stage (vertices,
         edge nodes, face nodes: a face is the Coons patch of its already projected edges). With
-        reset_vertices the surface vertices' dofs are set onto their projection."""
+        reset_vertices the surface vertices' dofs are set onto their projection.
+        rows (bool mask over the fine nodes, local mode): only these nodes get a new projection, all
+        others keep their R, N (their fill stays bit-identical)."""
         n = len(self.P0)
         R = torch.zeros(n, 3, dtype=DT)
         N = torch.zeros(n, 3, dtype=DT)
+        keep = None
+        if rows is not None and self.R is not None:
+            keep = torch.as_tensor(~np.asarray(rows, bool))
+            R[keep], N[keep] = self.R[keep], self.N[keep]
         self.R, self.N = R, N                            # N = 0: no constraint while building
         with torch.no_grad():
             for st in (0, 1, 2, 3):
@@ -799,6 +806,8 @@ class BlockModel:
                     continue
                 Y = self.fill().numpy()
                 sel = np.flatnonzero(self.pstage == st)
+                if keep is not None:
+                    sel = sel[~keep.numpy()[sel]]
                 if not len(sel):
                     continue
                 Rn, Nn = R.numpy(), N.numpy()
@@ -809,10 +818,122 @@ class BlockModel:
                     Nn[ii] = nrm
                 if st == 0 and reset_vertices and len(self.sv_t):
                     # vertex dofs onto the surface: V = R exactly
-                    fv = self.vfine[self.sv]
-                    slot = self.sv_slot
-                    self.xv[slot] = (torch.as_tensor(Rn[fv]) - self.V0[self.sv_t]) / self.hv[self.sv_t, None]
+                    sv = self.sv_t
+                    if keep is not None:
+                        sv = sv[~keep[self.vfine_t[sv]]]
+                    fv = self.vfine[sv.numpy()]
+                    slot = torch.as_tensor([self.slot_of_free[int(v)] for v in sv.tolist()], dtype=torch.long)
+                    if len(fv):
+                        self.xv[slot] = (torch.as_tensor(Rn[fv]) - self.V0[sv]) / self.hv[sv, None]
         return R
+
+    def freeze_projection(self):
+        """Local mode start: every boundary node held exactly where the current fill puts it (R = Y,
+        N = 0, so the fill is unchanged bit by bit); ``reproject(rows=...)`` later projects only the
+        nodes a local solve moves."""
+        n = len(self.P0)
+        self.R, self.N = None, None
+        with torch.no_grad():
+            Y = self.fill()
+        self.R, self.N = Y.clone(), torch.zeros(n, 3, dtype=DT)
+        self.Y_r = Y.clone()
+        self.project_quads(Y)
+        self.project_samples(Y)
+
+    # ---------------------------------------------------------- locality (sparse structure of the fill)
+    def _pattern(self):
+        if getattr(self, "_Mpat", None) is None:
+            import scipy.sparse as sp
+            P = self.M_np.copy()
+            P.data = np.ones_like(P.data)
+            self._Mpat = P.tocsr()
+            F = self.Mf_np.copy()
+            F.data = np.ones_like(F.data)
+            self._Mfpat = F.tocsr()
+            self._bf_pos = -np.ones(len(self.P0), np.int64)
+            self._bf_pos[self.bf_rows.numpy()] = np.arange(len(self.bf_rows))
+            ne = -np.ones(len(self.P0), np.int64)
+            for k, e in enumerate(self.edges):
+                ne[e["ids"][1:-1]] = k
+            self._node_edge = ne
+            nc = len(self.H)
+            self._Hpat = sp.csr_matrix((np.ones(self.H.size), (np.repeat(np.arange(nc), 8), self.H.ravel())),
+                                       shape=(nc, len(self.P0)))
+            self._sheet_edges = [np.asarray(s["edges"], np.int64) for s in self.sheets]
+        return self._Mpat
+
+    def sources_of_cells(self, cells, ring: int = 0):
+        """Block vertices and edges whose positions enter the fill of the given fine cells (through the
+        sparse operator M: cell nodes -> the vertex / edge nodes of their rows, plus the border of a
+        projected boundary face), grown by `ring` rings (edges at the vertices and their far ends).
+        Returns (vertices, edges) as sorted arrays (all kinds; filter with ``free_dofs``)."""
+        Mp = self._pattern()
+        nodes = np.unique(self.H[np.asarray(cells, np.int64)].ravel())
+        cols = np.unique(Mp[nodes].indices)
+        bp = self._bf_pos[cols]
+        if (bp >= 0).any():
+            cols = np.unique(np.r_[cols, self._Mfpat[bp[bp >= 0]].indices])
+        lv = self.level[cols]
+        verts = {self.vid[int(c)] for c in cols[lv == 0]}
+        edges = set(np.unique(self._node_edge[cols[lv == 1]]).tolist()) - {-1}
+        for k in list(edges):
+            verts |= {int(self.edge_v[k, 0]), int(self.edge_v[k, 1])}
+        for _ in range(int(ring)):
+            va = np.fromiter(verts, np.int64)
+            inc = np.flatnonzero(np.isin(self.edge_v[:, 0], va) | np.isin(self.edge_v[:, 1], va))
+            edges |= set(inc.tolist())
+            verts |= set(self.edge_v[inc].ravel().tolist())
+        return np.array(sorted(verts), np.int64), np.array(sorted(edges), np.int64)
+
+    def free_dofs(self, verts, edges, which=("vertices", "edges")):
+        """The movable subset: (vertices with dofs, edges with free bends, sheets of the edges if grading)."""
+        v = np.intersect1d(verts, np.r_[self.free_v, self.curve_v]) if "vertices" in which else np.zeros(0, np.int64)
+        e = np.intersect1d(edges, self.free_e) if "edges" in which else np.zeros(0, np.int64)
+        s = np.unique(self.edge_sheet[edges]) if ("grading" in which and len(edges)) else np.zeros(0, np.int64)
+        return v.astype(np.int64), e.astype(np.int64), s.astype(np.int64)
+
+    def affected_nodes(self, verts, edges, sheets=()):
+        """Bool mask of the fine nodes whose fill depends on the dofs of the given vertices, edges and
+        sheets (structural: the sparsity of M, nothing else changes bit by bit)."""
+        Mp = self._pattern()
+        n = len(self.P0)
+        z = np.zeros(n)
+        verts = np.asarray(verts, np.int64)
+        z[self.vfine[verts]] = 1
+        ek = set(np.asarray(edges, np.int64).tolist())
+        if len(verts):
+            ek |= set(np.flatnonzero(np.isin(self.edge_v[:, 0], verts) | np.isin(self.edge_v[:, 1], verts)).tolist())
+        for s in sheets:
+            ek |= set(self._sheet_edges[int(s)].tolist())
+        for k in ek:
+            z[self.edges[k]["ids"][1:-1]] = 1
+        if len(self.bf_rows):
+            zf = self._Mfpat @ z
+            z[self.bf_rows.numpy()[zf > 0]] = 1
+        return (Mp @ z > 0) | (z > 0)
+
+    def cells_of_nodes(self, mask):
+        self._pattern()
+        return np.flatnonzero(self._Hpat @ np.asarray(mask, float) > 0)
+
+    def dof_masks(self, params, verts, edges, sheets):
+        """Flat indices (into torch.cat of `params`) of the dofs of the given vertices, edges, sheets."""
+        out, o = [], 0
+        vs, es, ss = set(np.asarray(verts).tolist()), set(np.asarray(edges).tolist()), set(np.asarray(sheets).tolist())
+        for x in params:
+            if x is self.xv:
+                m = np.isin(self.free_v, list(vs))[:, None].repeat(3, 1)
+            elif x is self.xs:
+                m = np.isin(self.curve_v, list(vs))
+            elif x is self.xe:
+                m = np.isin(self.free_e, list(es))[:, None, None].repeat(2, 1).repeat(3, 2)
+            elif x is self.xg:
+                m = np.isin(np.arange(len(self.sheets)), list(ss))[:, None].repeat(2, 1)
+            else:
+                m = np.zeros(x.shape, bool)
+            out.append(o + np.flatnonzero(m.ravel()))
+            o += x.numel()
+        return np.concatenate(out) if out else np.zeros(0, np.int64)
 
     def project_quads(self, Y):
         """Closest points and normals of the boundary quad centres (for the chord error term)."""

@@ -146,3 +146,99 @@ def test_curve_vertex_slides_on_its_curve():
     # the curve vertices are the interface corners on the box edges x in (0, 2), y, z in {0, 1}: they moved in x only
     V0 = M.P0[M.vfine[M.curve_v]]
     assert np.abs(V - V0)[:, 1:].max() < 1e-12 and np.abs(V - V0)[:, 0].min() > 0.05
+
+
+# ------------------------------------------------------------------ local (worst-k max-min) mode
+def _box_nb(nb=4, n=2, vert=(1, 1, 1), move=(0.0, 0.0, 0.0)):
+    """nb^3 blocks on the unit cube, n cells per block and axis; the block vertex with block index `vert`
+    moved by `move` (fraction of the block size), the fine grid following trilinearly in its 8 blocks."""
+    x = np.linspace(0, 1, nb * n + 1)
+    X, Y, Z = np.meshgrid(x, x, x, indexing="ij")
+    P = np.stack([X, Y, Z], -1)
+    c = np.asarray(vert) / nb
+    w = np.ones_like(X)
+    for ax, A in enumerate((X, Y, Z)):
+        w = w * np.clip(1 - nb * np.abs(A - c[ax]), 0, 1)
+    P = P + w[..., None] * (np.asarray(move) / nb)
+    ids = np.arange(X.size).reshape(X.shape)
+    grids = [ids[i * n:(i + 1) * n + 1, j * n:(j + 1) * n + 1, k * n:(k + 1) * n + 1]
+             for i in range(nb) for j in range(nb) for k in range(nb)]
+    bs = from_grids(P.reshape(-1, 3), grids)
+    for key, users in bs.faces().items():
+        if len(users) == 1:
+            bs.face_info[key] = FaceInfo(PatchRole.WALL, 1)
+    return bs
+
+
+def _sj_cells(P, bs):
+    return hex_corner_jacobians(np.asarray(P)[np.vstack([dof.grid_cells(G) for G in bs.grids])]).min(1)
+
+
+def test_affected_nodes_match_perturbation():
+    """the structural influence (sparsity of the fill operator) covers every node a dof change moves, and
+    nodes outside it stay bit-identical"""
+    bs = _box_nb(nb=3, n=2, move=(0.3, 0.2, 0.1))
+    M = dof.BlockModel(bs)
+    M.freeze_projection()
+    with torch.no_grad():
+        Y0 = M.fill().clone()
+    verts, edges = M.sources_of_cells([0], ring=0)
+    fv, fe, fs = M.free_dofs(verts, edges, ("vertices", "edges", "grading"))
+    assert len(fv) and len(fe)
+    params = M.params(("vertices", "edges", "grading"))
+    idx = torch.as_tensor(M.dof_masks(params, fv, fe, fs))
+    x = torch.cat([p.detach().reshape(-1) for p in params])
+    x[idx] += 0.05 * torch.randn(len(idx), dtype=x.dtype, generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        o = 0
+        for p in params:
+            p.copy_(x[o:o + p.numel()].reshape(p.shape))
+            o += p.numel()
+        Y1 = M.fill()
+    moved = (Y1 != Y0).any(1).numpy()
+    aff = M.affected_nodes(fv, fe, fs)
+    assert moved.any() and not (moved & ~aff).any()
+    assert (~aff).sum() > 0
+
+
+def test_local_raises_min_and_keeps_frozen_bit_identical():
+    """a deliberately bad corner (one inner vertex pushed towards a neighbour): the local mode raises the
+    minimum, the region it never freed is bit-identical to the input, frozen block vertices do not move"""
+    bs = _box_nb(nb=4, n=2, vert=(1, 1, 1), move=(0.35, 0.315, 0.28))
+    sj0 = _sj_cells(bs.fine_points, bs)
+    assert 0 < sj0.min() < 0.3
+    out, rep = block_opt.run(bs, {"mode": "local", "time_limit": 60, "local_ring": 0, "local_ring_max": 1,
+                                  "local_dofs": ("vertices", "edges"),
+                                  "fill": "delta", "hausdorff_max": 1e6}, verbose=False, threads=2)
+    assert rep["mode"] == "local" and rep["accepted"] and rep["rounds"] >= 1
+    sj1 = _sj_cells(out.fine_points, bs)
+    assert sj1.min() > sj0.min() + 0.05 and (sj1 > 0).all()
+    assert 0 < rep["dofs_freed_total"] < rep["dofs_total"]
+    same = (out.fine_points == bs.fine_points).all(1)
+    assert 0 < rep["touched_nodes"] < len(bs.fine_points)
+    assert same.sum() >= len(bs.fine_points) - rep["touched_nodes"]
+    # the far corner block (index 3,3,3) is untouched bit by bit
+    G = bs.grids[-1]
+    assert (out.fine_points[G.ravel()] == bs.fine_points[G.ravel()]).all()
+    moved_v = np.linalg.norm(out.points - bs.points, axis=1) > 0
+    assert 0 < moved_v.sum() < len(bs.points)
+    # the boundary stays on the cube
+    M = dof.BlockModel(bs)
+    assert _on_unit_cube(out.fine_points[M.bnode]) < 1e-9
+
+
+def test_local_then_global_and_global_stall():
+    bs = _box_nb(nb=3, n=2, vert=(1, 1, 1), move=(0.35, 0.315, 0.28))
+    sj0 = _sj_cells(bs.fine_points, bs).min()
+    _, rep = block_opt.run(bs, {"mode": "local_then_global", "time_limit": 40, "iterations": 40,
+                                "hausdorff_max": 1e6, "stop_sj": 0.9},
+                           verbose=False, threads=2)
+    assert rep["accepted"] and rep["result"]["min_sj"] > sj0 and rep["mode"] == "local_then_global"
+    assert rep["local_s"] > 0 and rep["stop_reason"].startswith("target")      # local reached it: no global
+    _, rep = block_opt.run(bs, {"mode": "local_then_global", "time_limit": 40, "iterations": 20, "local_rounds": 1,
+                                "hausdorff_max": 1e6}, verbose=False, threads=2)
+    assert rep["accepted"] and rep["rounds"] == 1 and rep["global_s"] > 0
+    _, rep = block_opt.run(bs, {"time_limit": 60, "iterations": 10000, "stall_iters": 5, "stall_tol": 10.0,
+                                "hausdorff_max": 1e6},
+                           verbose=False, threads=2)
+    assert rep["stop_reason"].startswith("stall") and rep["time_s"] < 60

@@ -121,3 +121,28 @@ def test_boundary_quads_two_hexes():
     H = np.array([[idx(i, 0, 0), idx(i + 1, 0, 0), idx(i + 1, 1, 0), idx(i, 1, 0),
                    idx(i, 0, 1), idx(i + 1, 0, 1), idx(i + 1, 1, 1), idx(i, 1, 1)] for i in (0, 1)])
     assert len(boundary_quads(H)) == 10
+
+
+def test_merge_and_absorb_short_pieces():
+    from hexdp.strategies.phi_sweep.meridional import absorb_short, merge_same_tag
+    L = [seg("wall", 11, line((0, 0), (0, 1))), seg("wall", 12, line((0, 1), (0, 1.005), 3)),
+         seg("wall", 11, line((0, 1.005), (0, 2))), seg("wall", 12, line((0, 2), (0.3, 2))),
+         seg("interface", 18, line((0.3, 2), (0, 0)))]
+    out = merge_same_tag(absorb_short(merge_same_tag([L]), 0.02))[0]
+    assert [(s["role"], s["face"]) for s in out] == [("wall", 11), ("wall", 12), ("interface", 18)]
+    assert len(out[0]["pts"]) == 50 + 2 + 49                      # the 5 mm sliver of face 12 joined face 11
+
+
+def test_blunt_removes_the_knife_apex():
+    from hexdp.strategies.cgrid import cgrid2d
+    x = np.linspace(0, 1, 501); y = 0.05 * np.sin(np.pi * x)            # lens, knife apexes at x = 0 and 1
+    W = np.vstack([np.c_[x, y][:-1], np.c_[x[::-1], -y[::-1]][:-1]])
+    W = np.vstack([W, W[:1]])
+    old = cgrid2d.BLUNT
+    try:
+        cgrid2d.BLUNT = 0.2
+        Q, removed = cgrid2d.blunt(W, True, 0.1)
+    finally:
+        cgrid2d.BLUNT = old
+    assert removed > 0
+    assert Q[:, 0].max() < 0.99 and Q[:, 0].min() > 0.01                 # both apexes are gone, not kept as spikes

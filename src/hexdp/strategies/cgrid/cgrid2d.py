@@ -499,7 +499,7 @@ class CGrid:
         return P, Qa, out_blocks
 
 
-BLUNT = 0.0          # knife edges: wall cut where the local thickness < BLUNT * nominal thickness
+BLUNT = float(os.environ.get("HEXDP_CG_BLUNT", 0.0))   # knife edges: wall cut where the local thickness < BLUNT * nominal thickness
 
 
 def blunt(W, closed, t):
@@ -517,6 +517,12 @@ def blunt(W, closed, t):
             thin[i] = True
     if not thin.any():
         return W, 0.0
+    # the apex itself has its opposite neighbours within 3 indices and is not marked: close short gaps between thin
+    # points (otherwise the apex survives as a spike and the knife stays a knife)
+    n_ = len(thin); idx = np.nonzero(thin)[0]
+    gaps = [(a, b) for a, b in zip(idx, np.r_[idx[1:], idx[0] + n_]) if 1 < b - a <= 8]
+    for a, b in gaps:
+        thin[np.arange(a + 1, b) % n_] = True
     keep = ~thin
     Q = P[keep]
     removed = np.sum(np.linalg.norm(np.diff(P, axis=0), axis=1)[thin[:-1]])

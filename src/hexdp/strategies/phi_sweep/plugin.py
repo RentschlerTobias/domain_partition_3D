@@ -35,6 +35,8 @@ PARAMS = {
     "collapse_h": ParamSpec(0.15, "cell size of the collapse guard re-fit", unit="m", lower=0),
     "template": ParamSpec("", "layout_final.json of a reference sample: reuse its merges (same block count for a "
                           "family); empty = greedy collapse on this sample", kind="path"),
+    "blunt": ParamSpec(0.0, "knife edges: cut the wall where it is thinner than blunt * wall thickness (changes the "
+                       "geometry; 0.1 lifts the canada ring-3 knife TE from sJ 0.036 to 0.054)", lower=0.0, upper=0.5),
     "workers": ParamSpec(2, "worker processes", lower=1),
 }
 
@@ -91,7 +93,8 @@ class PhiSweepStrategy:
         if not out.exists():
             run_module(ctx, "hexdp.strategies.cgrid.sweep3d_c",
                        [params["h2d"], params["a_core"], "--cgrid-dir", ws / "cgrid", "--sweep-dir", ws,
-                        "--workers", params["workers"]], "sweep3d_c.log", cwd=ws / "cgrid")
+                        "--workers", params["workers"]], "sweep3d_c.log", cwd=ws / "cgrid",
+                       env={"HEXDP_CG_BLUNT": str(params["blunt"])})
         bs = read_blocks_vtk(out)
         bs.meta["cad"] = str(geo.path)
         bs.meta["roles"] = str(rp)

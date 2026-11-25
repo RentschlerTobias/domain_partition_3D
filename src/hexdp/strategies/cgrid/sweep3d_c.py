@@ -252,6 +252,13 @@ def run(cgrid_dir=".", sweep_dir=None, out=None, h2d=0.1, a_core=0.45, workers=8
                 P = B["tfi"].copy()
                 if (B["sj_tfi"] < 0.05).any():
                     P, nm = untangle_block(P); B["untangled_nodes"] = nm
+                    # still below the gate and worse than the swept fill (stacked section meshes, same block
+                    # faces): keep the swept fill for this block
+                    s_u, s_s = float(hex_sj(P).min()), float(B["sj_sweep"].min())
+                    if s_u < min(0.05, s_s):
+                        P = B["sweep"].copy(); B["fill"] = "sweep"
+                        print(f"   [fill] {B['name']}: TFI+untangle min sJ {s_u:.3f} < swept fill {s_s:.3f} -> swept fill",
+                              flush=True)
             B[mode] = P
             sj = hex_sj(P); B[f"sj_{mode}"] = sj; allsj.append(sj.ravel())
         allsj = np.concatenate(allsj)
@@ -279,6 +286,7 @@ def run(cgrid_dir=".", sweep_dir=None, out=None, h2d=0.1, a_core=0.45, workers=8
     for B in blocks3d:
         B["tfi_raw"] = B["tfi"]; B["tfi"] = B["tfi_untangled"]; B["sj_tfi_raw"] = B["sj_tfi"]; B["sj_tfi"] = B["sj_tfi_untangled"]
     res["untangled_blocks"] = {B["name"]: B.get("untangled_nodes", 0) for B in blocks3d if B.get("untangled_nodes")}
+    res["swept_fill_blocks"] = [B["name"] for B in blocks3d if B.get("fill") == "sweep"]
     print("[3d] untangled interior nodes per block:", res["untangled_blocks"], flush=True)
     for bi, B in enumerate(blocks3d):
         P = B["tfi"]; nid = B["nid"]

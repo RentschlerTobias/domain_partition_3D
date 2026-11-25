@@ -40,7 +40,8 @@ class Layer:
 
 
 def make_layer(cad: Cad, ps: Passage, blade_grid: FaceGrid, pa_grid: FaceGrid, s: float,
-               n_blade: int = 1200, n_pa: int = 600) -> Layer:
+               n_blade: int = 1200, n_pa: int = 600, check_inside: bool = False,
+               wall_edge: bool = False) -> Layer:
     t = np.linspace(0.0, 1.0, 2001)
     M = ps.merid.zr(t, np.full_like(t, s))
     dm = np.linalg.norm(np.diff(M, axis=0), axis=1)
@@ -56,13 +57,39 @@ def make_layer(cad: Cad, ps: Passage, blade_grid: FaceGrid, pa_grid: FaceGrid, s
     c = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(X, axis=0), axis=1))]
     U2 = np.interp(np.linspace(0, c[-1], n_blade), c, U)
     U2[0], U2[-1] = U[0], U[-1]
-    U, V, X = section(cad, ps, blade_grid, s, U=U2)
+    U, V, X, res = section(cad, ps, blade_grid, s, U=U2, iters=12, return_residual=True)
     if blade_grid.periodic:            # drop the repeated seam point
-        U, V, X = U[:-1], V[:-1], X[:-1]
+        U, V, X, res = U[:-1], V[:-1], X[:-1], res[:-1]
+    # where the blade carrier does not reach the layer (a trimmed blade near hub/shroud at LE/TE) the root
+    # finding does not converge: drop those points (the loop bridges them)
+    ok = res < 1e-6 if check_inside else np.ones(len(res), bool)
+    # points on the carrier beyond the trimmed blade face (the carrier continues past a rounded TE/LE and may
+    # cross the layer there again): keep only points inside the face's trimming
+    if check_inside:
+        from hexdp.strategies.turbo.passage import _uv
+        uvq = _uv(blade_grid, U, V)
+        inside = np.array([cad.g.model.isInside(2, int(blade_grid.face), q.tolist(), parametric=True) > 0
+                           for q in uvq])
+        if inside.sum() > 0.8 * len(inside):
+            ok &= inside
+    if ok.sum() < 0.8 * len(ok):
+        raise ValueError(f"layer s={s}: blade section did not converge on {np.sum(~ok)} of {len(ok)} points")
+    U, V, X = U[ok], V[ok], X[ok]
+    if wall_edge and s in (0.0, 1.0):
+        # hub / shroud layer: the blade carrier may end at the wall (trimmed exactly there): take the CAD edge
+        # blade | wall instead of a section; nodes are projected onto that edge (U, V unused -> nan)
+        X = _wall_loop(cad, ps, "hub" if s == 0.0 else "shroud")
+        U, V = np.full(len(X), np.nan), np.full(len(X), np.nan)
+    # drop coincident consecutive points
+    keep = np.r_[True, np.linalg.norm(np.diff(X, axis=0), axis=1) > 1e-12 * np.ptp(X, axis=0).max()]
+    U, V, X = U[keep], V[keep], X[keep]
     B = to_mu_theta(X)
     # orientation: counter-clockwise in (mu, theta)
     area = 0.5 * np.sum(B[:, 0] * np.roll(B[:, 1], -1) - np.roll(B[:, 0], -1) * B[:, 1])
-    buv = np.c_[U, V]
+    # the along parameter is periodic (seam somewhere on the loop): unwrap it so that interpolating between two
+    # loop points never jumps across the seam (wrapped back when the carrier is evaluated)
+    per = blade_grid.U[-1] - blade_grid.U[0]
+    buv = np.c_[np.unwrap(U, period=per) if blade_grid.periodic and np.isfinite(U).all() else U, V, X]
     if area < 0:
         B, buv = B[::-1], buv[::-1]
     U, V, X = section(cad, ps, pa_grid, s, n_along=n_pa)
@@ -73,6 +100,22 @@ def make_layer(cad: Cad, ps: Passage, blade_grid: FaceGrid, pa_grid: FaceGrid, s
     # the face may end a hair before/after the channel ends: extend the graph linearly to mu = 0 and mu_out
     P, puv = _extend_graph(P, puv, 0.0, mu[-1])
     return Layer(s, t, mu, B, buv, P, puv, ps.pitch)
+
+
+def _wall_loop(cad, ps, wall, n=3000):
+    """The closed curve blade | wall as an ordered point loop (the curves of the edge chained end to end)."""
+    b, w = ps.roles["blade"], ps.roles[wall][0]
+    cs = [c for f in b for c in cad.face_curves[f] if c in cad.face_curves[w]]
+    pieces = [cad.curve_points(c, max(50, n // len(cs))) for c in cs]
+    loop = pieces.pop(0)
+    while pieces:
+        d = [min(np.linalg.norm(p[0] - loop[-1]), np.linalg.norm(p[-1] - loop[-1])) for p in pieces]
+        k = int(np.argmin(d))
+        p = pieces.pop(k)
+        loop = np.vstack([loop, (p if np.linalg.norm(p[0] - loop[-1]) <= np.linalg.norm(p[-1] - loop[-1]) else p[::-1])[1:]])
+    if np.linalg.norm(loop[0] - loop[-1]) < 1e-9 * np.ptp(loop, axis=0).max():
+        loop = loop[:-1]
+    return loop
 
 
 def _extrap(tt, t, mu):

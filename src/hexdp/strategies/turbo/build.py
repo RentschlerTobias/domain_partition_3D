@@ -37,6 +37,7 @@ class TurboParams:
     smooth_iters: int = 5000
     w_curv: float = 1.0
     project_walls: bool = True
+    warm_start: bool = False        # warm-start each layer's Winslow from the layer below (off: drifts, see REPORT)
 
 
 def build_passage(path, roles=None, prm: TurboParams | None = None, log=None) -> tuple[BlockStructure, dict]:
@@ -65,7 +66,7 @@ def build_passage(path, roles=None, prm: TurboParams | None = None, log=None) ->
         for s in s_lev:
             L = make_layer(cad, ps, bg, pg, float(s))
             m = build_layer_mesh(L, prm.topology, prm.counts, w_curv=prm.w_curv, bl_first=prm.bl_first,
-                                 smooth_iters=prm.smooth_iters, X_init=X_prev)
+                                 smooth_iters=prm.smooth_iters, X_init=X_prev if prm.warm_start else None)
             X_prev = m.info.get("X_raw")
             layers.append(L)
             meshes.append(m)
@@ -167,7 +168,21 @@ def _layer_points(cad, ps, bg, pg, L, m, a_is_up, project, roles):
     loop = m.info["loop"]
     bi = np.where(fl["blade"])[0]
     _, uv = loop.at(m.blade_a[bi])
-    out[bi] = cad.face_value(bg.face, _uv(bg, uv[:, 0], uv[:, 1]))
+    if L.s in (0.0, 1.0) and np.isnan(L.blade_uv[:, 0]).all():   # wall_edge layer: on the CAD edge blade | wall
+        w = roles["hub" if L.s == 0.0 else "shroud"][0]
+        cs = [c for f in roles["blade"] for c in cad.face_curves[f] if c in cad.face_curves[w]]
+        Y = uv[:, 2:5]
+        best = None
+        for c in cs:
+            Z = cad.closest_curve(c, Y)
+            best = Z if best is None else np.where((np.linalg.norm(Z - Y, axis=1) <
+                                                    np.linalg.norm(best - Y, axis=1))[:, None], Z, best)
+        out[bi] = best
+    else:
+        if bg.periodic:
+            u0, per = bg.U[0], bg.U[-1] - bg.U[0]
+            uv[:, 0] = u0 + np.mod(uv[:, 0] - u0, per)
+        out[bi] = cad.face_value(bg.face, _uv(bg, uv[:, 0], uv[:, 1]))
     # periodic_a exact, periodic_b its rotated image
     a_ids = np.where(fl["up"] if a_is_up else fl["low"])[0]
     b_ids = np.where(fl["low"] if a_is_up else fl["up"])[0]

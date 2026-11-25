@@ -1,0 +1,99 @@
+"""OpenFOAM polyMesh of a turbo_passage block structure: one patch per role, the periodic pair as ``cyclic``
+patches with a rotational transform (the faces conform under the rotation by construction)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from hexdp.core.blockstructure import grid_cells
+from hexdp.quality import check_mesh_openfoam as cmo
+
+PATCH_TYPE = {"hub": "wall", "shroud": "wall", "blade": "wall", "inlet": "patch", "outlet": "patch",
+              "periodic_a": "cyclic", "periodic_b": "cyclic"}
+
+
+def write_foam(bs, case) -> Path:
+    case = Path(case)
+    hexes = np.vstack([grid_cells(G) for G in bs.grids])
+    used, inv = np.unique(hexes, return_inverse=True)
+    P = bs.fine_points[used]
+    H = inv.reshape(hexes.shape)
+    faces, owner, neigh = cmo.build_polymesh(P, H)
+    nb = int((neigh < 0).sum())
+    ni = len(faces) - nb
+    o = np.lexsort((neigh[:ni], owner[:ni]))          # internal faces in upper triangular order
+    faces[:ni], owner[:ni], neigh[:ni] = faces[:ni][o], owner[:ni][o], neigh[:ni][o]
+    # role of every boundary face: node ids of the boundary quads per role
+    names = bs.meta["surface_names"]
+    role_of = {}
+    fmap = bs.faces()
+    remap = {int(u): i for i, u in enumerate(used)}
+    for key, fi in bs.face_info.items():
+        role = names.get(fi.surface, names.get(str(fi.surface)))
+        b, ax, sd = fmap[key][0]
+        G = bs.grids[b]
+        idx = [slice(None)] * 3
+        idx[ax] = -1 if sd else 0
+        F = G[tuple(idx)]
+        Q = np.stack([F[:-1, :-1], F[1:, :-1], F[1:, 1:], F[:-1, 1:]], -1).reshape(-1, 4)
+        for q in Q:
+            role_of[tuple(sorted(remap[int(x)] for x in q))] = role
+    broles = [role_of[tuple(sorted(f))] for f in faces[ni:]]
+    order = sorted(range(nb), key=lambda i: list(PATCH_TYPE).index(broles[i]))
+    # cyclic: face k of periodic_b must be the image of face k of periodic_a
+    ia = [i for i in order if broles[i] == "periodic_a"]
+    ib = [i for i in order if broles[i] == "periodic_b"]
+    if ia:
+        from scipy.spatial import cKDTree
+
+        tr = next(i for i in bs.interfaces if i.kind == "periodic").transform
+        ps = bs._passage
+        ca = P[faces[ni:][ia]].mean(1)
+        cb = P[faces[ni:][ib]].mean(1)
+        d, j = cKDTree(cb).query(ps.rotate(ca))
+        if len(set(j.tolist())) != len(j):
+            raise RuntimeError("periodic faces do not pair up one to one")
+        ib_sorted = [ib[k] for k in j]
+        order = [i for i in order if broles[i] not in ("periodic_a", "periodic_b")]
+        pos = list(PATCH_TYPE).index("periodic_a")
+        head = [i for i in order if list(PATCH_TYPE).index(broles[i]) < pos]
+        tail = [i for i in order if list(PATCH_TYPE).index(broles[i]) > pos]
+        order = head + ia + ib_sorted + tail
+        del tr
+    faces = np.vstack([faces[:ni], faces[ni:][order]])
+    owner = np.r_[owner[:ni], owner[ni:][order]]
+    neigh = np.r_[neigh[:ni], neigh[ni:][order]]
+    cmo.write_case(case, P, faces, owner, neigh)
+    counts = {r: sum(1 for x in broles if x == r) for r in PATCH_TYPE}
+    tr = next(i for i in bs.interfaces if i.kind == "periodic").transform
+    out = [cmo._POLY_HEADER.format(cls="polyBoundaryMesh", obj="boundary"), f"{len(PATCH_TYPE)}\n(\n"]
+    start = ni
+    for r, t in PATCH_TYPE.items():
+        out.append(f"    {r}\n    {{\n        type            {t};\n")
+        if t == "wall":
+            out.append("        inGroups        1 ( wall );\n")
+        if t == "cyclic":
+            other = "periodic_b" if r == "periodic_a" else "periodic_a"
+            ang = tr["angle_deg"] if r == "periodic_a" else -tr["angle_deg"]
+            ax = " ".join(f"{x:.12g}" for x in tr["rotation_axis"])
+            pt = " ".join(f"{x:.12g}" for x in tr["axis_point"])
+            out.append(f"        inGroups        1 ( cyclic );\n        neighbourPatch  {other};\n"
+                       f"        transform       rotational;\n        rotationAxis    ({ax});\n"
+                       f"        rotationCentre  ({pt});\n        rotationAngle   {ang:.12g};\n")
+        out.append(f"        nFaces          {counts[r]};\n        startFace       {start};\n    }}\n")
+        start += counts[r]
+    out.append(")\n")
+    (case / "constant" / "polyMesh" / "boundary").write_text("".join(out))
+    return case
+
+
+def check(bs, case) -> dict:
+    write_foam(bs, case)
+    text = cmo.run_checkmesh(Path(case))
+    (Path(case) / "checkMesh.log").write_text(text)
+    rep = cmo.parse_report(text)
+    rep["gate"] = cmo.evaluate(rep)
+    rep["mesh_ok"] = "Mesh OK." in text
+    return rep

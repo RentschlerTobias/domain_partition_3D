@@ -117,7 +117,9 @@ def read_roles(path, faces) -> dict[str, list[int]]:
     """Roles from a file: a list of role names in face order, {"faces": [...]}, {"<face tag>": role} or
     {role: [face tags]}."""
     d = json.loads(Path(path).read_text())
-    if isinstance(d, dict) and "faces" in d:
+    if isinstance(d, dict) and "face_roles" in d:       # hexdp dtoo_passage stage: roles in face order
+        d = d["face_roles"]
+    elif isinstance(d, dict) and "faces" in d:
         d = d["faces"]
     out: dict[str, list[int]] = {r: [] for r in ROLES}
     if isinstance(d, list):
@@ -527,7 +529,8 @@ def _uv(fg: FaceGrid, al, sp):
     return np.c_[sp, al] if fg.swap else np.c_[al, sp]
 
 
-def section(cad: Cad, ps: Passage, fg: FaceGrid, s_level: float, n_along=None, iters=8, U=None):
+def section(cad: Cad, ps: Passage, fg: FaceGrid, s_level: float, n_along=None, iters=8, U=None,
+            return_residual=False):
     """Points of face fg on the layer s = s_level: one per along-parameter value (fg.U, n_along values or the
     given U), exact on the carrier (secant refinement of the span parameter). Returns (along params, span
     params, xyz)."""
@@ -557,4 +560,8 @@ def section(cad: Cad, ps: Passage, fg: FaceGrid, s_level: float, n_along=None, i
         v = v + step
         if np.abs(s0 - s_level).max() < 1e-12:
             break
-    return U, v, cad.face_value(fg.face, _uv(fg, U, v))
+    X = cad.face_value(fg.face, _uv(fg, U, v))
+    if return_residual:
+        _, s_end, _ = ps.tst(X)
+        return U, v, X, np.abs(s_end - s_level)
+    return U, v, X

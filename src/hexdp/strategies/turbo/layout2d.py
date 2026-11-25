@@ -84,7 +84,7 @@ class Loop:
         Pc = np.vstack([self.P, self.P[:1]])
         Uc = np.vstack([self.uv, self.uv[:1]])
         return (np.c_[np.interp(a, self.a, Pc[:, 0]), np.interp(a, self.a, Pc[:, 1])],
-                np.c_[np.interp(a, self.a, Uc[:, 0]), np.interp(a, self.a, Uc[:, 1])])
+                np.stack([np.interp(a, self.a, Uc[:, c]) for c in range(Uc.shape[1])], -1))
 
     def normal(self, a):
         """Outward unit normal (into the fluid) at arc length a."""
@@ -96,12 +96,24 @@ class Loop:
         return np.c_[T[:, 1], -T[:, 0]]       # CCW loop: right-hand side is outside
 
 
+# trailing edge = sharpest turn near max mu (experimental, regressed canada; off) or the point of max mu
+TE_BY_TURN = False
+
+
 def make_loop(layer: Layer) -> Loop:
     B, uv = layer.blade, layer.blade_uv
     i_le = int(np.argmin(B[:, 0]))
     B, uv = np.roll(B, -i_le, axis=0), np.roll(uv, -i_le, axis=0)
     a = _cum(B, closed=True)
-    i_te = int(np.argmax(B[:, 0]))
+    # trailing edge: the sharpest turn among the loop points in the last 10 % of the mu range (for a strongly
+    # staggered sharp TE the point of largest mu can lie on a blade side, not at the tip)
+    span = np.ptp(B[:, 0])
+    cand = np.where(B[:, 0] >= B[:, 0].max() - 0.1 * span)[0]
+    k = max(1, len(B) // 200)
+    v1 = B - np.roll(B, k, 0)
+    v2 = np.roll(B, -k, 0) - B
+    turn = np.abs(np.arctan2(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0], (v1 * v2).sum(1)))
+    i_te = int(cand[np.argmax(turn[cand])]) if TE_BY_TURN else int(np.argmax(B[:, 0]))
     # curvature from a periodic spline over arc length
     Bc = np.vstack([B, B[:1]])
     sp = CubicSpline(a, Bc, bc_type="periodic", axis=0)
@@ -652,7 +664,7 @@ def build_o4_winslow(layer: Layer, cnt: Counts, *, c_le=0.08, c_te=0.92, w_curv=
 
 # ------------------------------------------------------------------------------------------- c5: C-grid + wake
 def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, iters=5000, n_cut=None,
-             tan0=1.0, outer_uniform=1.0, X_init=None, warm_iters=400) -> Mesh2D:
+             tan0=1.0, outer_uniform=1.0, X_init=None, warm_iters=400, te_d=0.0) -> Mesh2D:
     """C-grid around the blade with a wake cut from the trailing edge to the outlet: five blocks (two wake
     blocks, lower side, LE cap, upper side). The trailing edge is a block vertex with four cells around it, so a
     sharp (or blunt) trailing edge is meshed without the ~180 degree cells an O-grid needs there. One structured
@@ -672,9 +684,15 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     T = loop.at(a_te)[0][0]
     a_ll, a_ul = chord_vertex(loop, "lower", c_le), chord_vertex(loop, "upper", c_le)
     # blade nodes: TE -> lower side (backwards in a) -> LE cap -> upper side -> TE  (clockwise in a)
-    b_low = blade_distribution(loop, a_ll, a_te, cnt.n_side, w_curv)[::-1]          # TE .. ll
+    def te_cluster(a, at_end):
+        # finer blade nodes towards the trailing edge (a sharp TE has curvature at one point only, so the
+        # curvature weighting does not refine its neighbourhood)
+        x = (a - a[0]) / (a[-1] - a[0])
+        y = np.tanh(te_d * x) / np.tanh(te_d) if at_end else 1 - np.tanh(te_d * (1 - x)) / np.tanh(te_d)
+        return a[0] + y * (a[-1] - a[0]) if te_d > 0 else a
+    b_low = te_cluster(blade_distribution(loop, a_ll, a_te, cnt.n_side, w_curv), True)[::-1]   # TE .. ll
     b_le = blade_distribution(loop, a_ul - L, a_ll, cnt.n_le, w_curv)[::-1]         # ll .. ul (through LE)
-    b_up = blade_distribution(loop, a_te, a_ul, cnt.n_side, w_curv)[::-1]           # ul .. TE
+    b_up = te_cluster(blade_distribution(loop, a_te, a_ul, cnt.n_side, w_curv), False)[::-1]  # ul .. TE
     ba = np.mod(np.concatenate([b_low[:-1], b_le[:-1], b_up]), L)
     B = loop.at(ba)[0]
     # wake cut: Hermite from the TE (bisector direction) to W on the outlet
@@ -682,8 +700,9 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     # for sharp, blunt and round trailing edges; a central difference degenerates at a sharp tip)
     hh = 0.01 * L
     pm, pp = loop.at(np.array([a_te - hh, a_te + hh]))[0]
-    d0 = -((pm - T) / np.linalg.norm(pm - T) + (pp - T) / np.linalg.norm(pp - T))
-    if np.linalg.norm(d0) < 1e-9:
+    with np.errstate(invalid="ignore", divide="ignore"):
+        d0 = -((pm - T) / np.linalg.norm(pm - T) + (pp - T) / np.linalg.norm(pp - T))
+    if not np.isfinite(d0).all() or np.linalg.norm(d0) < 1e-9:
         d0 = loop.normal(np.array([a_te]))[0]
     d0 /= np.linalg.norm(d0)
     th_lo_out, th_up_out = th_up(mu_out) - P, th_up(mu_out)

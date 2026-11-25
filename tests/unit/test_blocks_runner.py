@@ -67,3 +67,34 @@ def test_dataset_export_is_a_closed_outward_boundary(tmp_path):
     assert z["edge_ctrl"].shape == (z["edge_curves"].shape[0], 2, 3)
     assert z["edge_bezier_mode"].shape == (z["edge_curves"].shape[0],)
     assert set(np.unique(z["edge_bezier_mode"])) <= {0, 1, 2}
+
+
+def test_single_blade_in_full_hub_description():
+    z = dict(synthetic_rotor())
+    z["n_loops"] = 1                                     # a hub with ONE blade of nb = 4
+    rot = rotor_description(z)
+    assert len(rot["loops"]) == 1 and rot["symmetry"] == 1
+
+
+def test_check_chain_accepts_synthetic_rotor_and_rejects_wrong_orientation():
+    from hexdp.blocks.dtoo_rotor import check_chain
+    z = synthetic_rotor()
+    f, b = list(z["fillet"]), list(z["blade"])
+    check_chain([f, b], z["r_hub"])
+    with pytest.raises(ValueError):
+        check_chain([f, [p[::-1] for p in b]], z["r_hub"])            # a patch traversed backwards
+    with pytest.raises(ValueError):
+        check_chain([f, b], z["r_hub"] + 0.01)                        # fillet root off the hub
+
+
+def test_machine_adapter_is_loadable():
+    from hexdp.blocks.dtoo_rotor import load_machine
+    spec = load_machine("canada_ru")
+    assert len(spec["stages"]) == 2 and len(spec["stages"][0]) == len(spec["stages"][1])
+
+
+def test_shear_search_never_worse_than_plain():
+    rot = rotor_description(synthetic_rotor())
+    a = band_layout(rot, h=0.08)
+    b = band_layout(rot, h=0.08, shear_search=True, sj_target=2.0)       # unreachable target: searches all shears
+    assert b["min_sj"] >= a["min_sj"] - 1e-12

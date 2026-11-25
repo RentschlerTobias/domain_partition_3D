@@ -45,15 +45,16 @@ def extend_root(blade, r_hub, nw):
     return out
 
 
-def rotor_description(z, fillet=True):
+def rotor_description(z, fillet=True, loops=0):
     r = float(z["r_hub"])
     nb = int(z["nb"])
     blade = list(np.asarray(z["blade"]))
     first = list(np.asarray(z["fillet"])) if fillet else extend_root(blade, r, np.asarray(z["fillet"]).shape[2])
     pts, pins = footprint(first, r)
     P = 2 * np.pi * r
-    loops = [(pts + [k * P / nb, 0.0], pins) for k in range(nb)]
-    return dict(r=r, z0=float(z["z0"]), z1=float(z["z1"]), symmetry=nb, loops=loops, stages=[first, blade],
+    nl = int(loops) or (int(z["n_loops"]) if "n_loops" in z else nb)               # blades in the solid (a hub with one blade: 1)
+    loops = [(pts + [k * P / nb, 0.0], pins) for k in range(nl)]
+    return dict(r=r, z0=float(z["z0"]), z1=float(z["z1"]), symmetry=nl, loops=loops, stages=[first, blade],
                 fillet=bool(fillet))
 
 
@@ -69,6 +70,11 @@ class DtooRotor:
         "nblades_const": ParamSpec("cV_ru_nBlades", "dtOO constant: number of blades"),
         "z_consts": ParamSpec("cV_ruMech_z_hub_0,cV_ruMech_z_hub_1", "dtOO constants: hub z range"),
         "adjust_plugin": ParamSpec("ru_adjustDomain", "dtOO plugin applied before the final build ('' = none)"),
+        "blades": ParamSpec(0, "blades in the solid: 0 = the machine adapter's / dtOO's number, nb = all blades "
+                            "(copies by 2 pi / nb about the axis)", lower=0),
+        "machine": ParamSpec("", "machine adapter (e.g. canada_ru; hexdp/blocks/machines/*.json): patches from analytic "
+                             "surfaces of the geometry, the dtoo_case / prefix / patches / constants above are then "
+                             "taken from the adapter"),
         "nu": ParamSpec(201, "surface samples along a patch", lower=3),
         "nw": ParamSpec(61, "surface samples from the hub to the tip", lower=3),
     }
@@ -81,8 +87,10 @@ class DtooRotor:
                     "--patches", params["patches"], "--nblades-const", params["nblades_const"],
                     "--z-consts", params["z_consts"], "--adjust-plugin", params["adjust_plugin"],
                     "--nu", params["nu"], "--nw", params["nw"]]
+            if params["machine"]:
+                args += ["--machine", params["machine"]]
             run_module(ctx, "hexdp.blocks.dtoo_rotor", args, "dtoo_rotor.log", occ=True,
                        env={"OSLO_LOCK_PATH": "/tmp", "FOAM_SIGFPE": "0"})
         else:
             ctx.decide("dtoo_rotor", "reuse rotor.npz", [str(f)])
-        return rotor_description(np.load(f), fillet=params["fillet"])
+        return rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"])

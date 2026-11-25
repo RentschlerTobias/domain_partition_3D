@@ -443,6 +443,15 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     else:
         model.freeze_projection()                      # local: nothing moves until a local solve frees it
     touched = np.ones(len(model.P0), bool) if mode == "global" else np.zeros(len(model.P0), bool)
+    # periodic coupling that changes the start (the sides did not match, or 'mean' moved the master side):
+    # the nodes it moves are re-projected and count as touched; acceptance is against the coupled start
+    coupled = model.per is not None
+    if coupled and mode != "global":
+        mv = np.array(sorted(set(model.master_v) | set(model.slave_v)), np.int64)
+        me = np.array(sorted(set(model.master_e) | set(model.slave_e)), np.int64)
+        mask = model.affected_nodes(mv, me, ())
+        model.reproject(rows=mask)
+        touched |= mask
     stop = {"reason": "", "local_s": 0.0, "global_s": 0.0}
     trace = []                                         # (t, min sJ) at every new best valid state
     with torch.no_grad():
@@ -695,10 +704,14 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
               f"{q_end['min_sj']:.4f}", flush=True)
     ch_end = float(model.chord_error(Y, exact=True).max())
     q_input["chord_max"], q_end["chord_max"] = float(model.chord0.max()), ch_end
-    accepted = (q_end["inverted"], -q_end["min_sj"]) < (q_input["inverted"], -q_input["min_sj"])
+    q_ref = q_start if coupled else q_input
+    accepted = (q_end["inverted"], -q_end["min_sj"]) < (q_ref["inverted"], -q_ref["min_sj"])
     if ch_end > float(model.chord0.max()) * 1.1 + 1e-12 * model.scale:
         accepted = False                                  # Hausdorff guard (boundary chord error +10 %)
-    return {"Y": Y if accepted else torch.as_tensor(model.P0), "accepted": bool(accepted), "input": q_input,
+    if coupled:
+        q_end["periodic_mismatch"] = model.periodic_mismatch(Y)
+    return {"Y": Y if accepted else (Y0 if coupled else torch.as_tensor(model.P0)), "accepted": bool(accepted),
+            "coupled": coupled, "input": q_input,
             "start_fill": q_start, "result": q_end, "iterations": it_total, "backtracks": n_back,
             "time_s": round(time.time() - t_start, 2), "log": log, "mode": mode,
             "stop_reason": stop["reason"] or "iterations", "local_s": stop["local_s"], "global_s": stop["global_s"],
@@ -718,9 +731,11 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
     if threads:
         torch.set_num_threads(int(threads))
     t0 = time.time()
+    bs, per_cfg, per_rep = periodic_setup(bs, p.pop("periodic", "auto"), verbose=verbose)
     tris, src = surf.auto(bs, workspace) if p.pop("surfaces", "auto") == "auto" else ({}, "start boundary (refined)")
     model = BlockModel(bs, bubble=p.pop("fill", "delta") == "delta", verbose=verbose, surfaces=tris,
-                       move_surface_vertices="vertices" in tuple(p.get("dofs", DEFAULTS["dofs"])))
+                       move_surface_vertices="vertices" in tuple(p.get("dofs", DEFAULTS["dofs"])),
+                       periodic=per_cfg, periodic_init=p.pop("periodic_init", "mean"))
     res = optimise(model, verbose=verbose, **p)
     Y = res.pop("Y")
     touched = res.pop("touched")
@@ -754,8 +769,54 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
                 Y, res["accepted"], res["result"], res["backoff"] = Yf, True, q, f
                 res["hausdorff"]["after"], res["hausdorff"]["ratio"] = hf * h0["max"], hf
                 break
-    out = model.to_structure(Y) if res["accepted"] else bs
+    if per_rep is not None:
+        per_rep["mismatch_input"] = model.per_info["start_mismatch"] if model.per_info else None
+        per_rep["mismatch_after"] = model.periodic_mismatch(Y) if model.per is not None else None
+        res["periodic"] = per_rep
+    out = model.to_structure(Y) if (res["accepted"] or model.per is not None) else bs
+    if model.per is not None:
+        from hexdp.core.blockstructure import Interface
+        out.interfaces = [i for i in out.interfaces if i.kind != "periodic"] + [Interface(
+            "periodic", *periodic_sides_of(bs), {"rotation_axis": per_cfg["axis"], "angle_deg": per_cfg["angle_deg"],
+                                                 "conformal": True})]
     return out, res
+
+
+def periodic_sides_of(bs):
+    from hexdp.opt import periodic as per
+    return per.periodic_sides(bs)
+
+
+def periodic_setup(bs, mode="auto", verbose=True):
+    """Periodic coupling for block_opt: (structure, BlockModel periodic config or None, report).
+    mode 'off': none; 'auto': detect the rotation and the block-face correspondence of the periodic pair,
+    unify the divisions of the coupled sheets when they differ ('auto' does this, 'match' only couples a
+    pair that matches already)."""
+    if mode == "off":
+        return bs, None, None
+    from hexdp.opt import periodic as per
+    sides = per.periodic_sides(bs)
+    if not sides:
+        return bs, None, None
+    t0 = time.time()
+    rot = per.detect_rotation(bs, sides)
+    R = per.rotation_matrix(rot["axis"], rot["angle"])
+    m = per.match_faces(bs, R, sides)
+    rep = {"rotation": rot, "faces": [len(sides[0]), len(sides[1])], "match": m.get("reason") or "ok",
+           "corner_dist_max": m.get("corner_dist_max")}
+    if not m["ok"] and "vmap" in m and mode == "auto":
+        bs, urep = per.unify_divisions(bs, m)
+        rep["unified"] = urep
+        sides = per.periodic_sides(bs)
+        m = per.match_faces(bs, R, sides)
+        rep["match_after_unify"] = m.get("reason") or "ok"
+    rep["coupled"] = bool(m["ok"])
+    rep["setup_s"] = round(time.time() - t0, 2)
+    if verbose:
+        print("[block_opt] periodic", json.dumps(rep, default=str), flush=True)
+    if not m["ok"]:
+        return bs, None, rep
+    return bs, {"R": R, "pairs": per.node_pairs(bs, m), "angle_deg": rot["angle_deg"], "axis": rot["axis"]}, rep
 
 
 class BlockOptOp:
@@ -807,6 +868,11 @@ class BlockOptOp:
         "threads": ParamSpec(0, "torch threads (0 = the job's cores)", lower=0),
         "surfaces": ParamSpec("auto", "reference surfaces: auto (exact geometry left by the strategy, e.g. the "
                               "dtoo_rotor sampling, else the start boundary) or start", choices=("auto", "start")),
+        "periodic": ParamSpec("auto", "periodic face pair: auto (couple side a = R side b node by node; detect R and "
+                              "the block correspondence; unify the cell counts of coupled sheets if they differ), "
+                              "match (couple only an already matching pair), off", choices=("auto", "match", "off")),
+        "periodic_init": ParamSpec("mean", "coupled start when the sides differ: mean (both sides move half way) "
+                                   "or master (side b is rotated onto side a)", choices=("mean", "master")),
     }
 
     def applicable(self, bs, geo):

@@ -133,7 +133,7 @@ class BlockModel:
 
     def __init__(self, bs, feature_angle: float = 30.0, refine_edges: int = 8, refine_faces: int = 3,
                  move_surface_vertices: bool = True, bubble: bool = True, surfaces: dict | None = None,
-                 max_samples: int = 40000,
+                 max_samples: int = 40000, periodic=None, periodic_init: str = "mean",
                  verbose: bool = False):
         if not bs.grids:
             raise ValueError("block_opt needs a filled block structure (fine grids)")
@@ -149,19 +149,22 @@ class BlockModel:
         self._faces(bs)
         self._edges(feature_angle, refine_edges)
         self._vertices(move_surface_vertices, feature_angle)
-        self._chains()
+        self._periodic(periodic)
         self._surfaces(refine_faces, surfaces or {})
+        self._chains()
         self._sheets(bs)
         self._init_dofs()
         self._edge_batch()
         self._projection_sets()
         self._operator(bubble)
+        self._periodic_init(periodic_init)
         self.R = self.N = self.Y_r = None
         self.info = {"blocks": len(self.grids), "fine_nodes": len(self.P0), "cells": len(self.H),
                      "vertices": {k: int(v) for k, v in collections.Counter(self.vkind.values()).items()},
                      "edges": {k: int(v) for k, v in collections.Counter(e["kind"] for e in self.edges).items()},
                      "boundary_faces": int(sum(f["boundary"] for f in self.faces)),
-                     "sheets": len(self.sheets), "surfaces": len(self.surf), "build_s": round(time.time() - t0, 2)}
+                     "sheets": len(self.sheets), "surfaces": len(self.surf), "periodic": self.per_info,
+                     "build_s": round(time.time() - t0, 2)}
         if verbose:
             print("[block_opt] model", self.info, flush=True)
 
@@ -315,6 +318,103 @@ class BlockModel:
             else:
                 self.vkind[v] = "fixed"
 
+    # ---------------------------------------------------------- periodic coupling
+    def _periodic(self, cfg):
+        """Couple a periodic face pair: every fine node of side a (slave) is R times its partner on side b
+        (master), R the rotation of ``cfg`` = {'R': 3x3, 'pairs': (b ids, a ids)} (``hexdp.opt.periodic``).
+        Slave vertices and edges have no dofs; their sheets are merged with the master sheets (one grading);
+        the fill writes R Z[master] into the slave rows at every level (vertex / edge nodes, face offsets),
+        so the slave face is the rotated master face exactly (up to rounding, then overwritten bitwise)."""
+        self.per = None
+        self.per_info = None
+        if not cfg:
+            return
+        nb_, na_ = (np.asarray(x, np.int64) for x in cfg["pairs"])
+        self.per = {"R": torch.as_tensor(np.asarray(cfg["R"], float), dtype=DT)}
+        self.per["Rt"] = self.per["R"].T.contiguous()
+        self.per["nb"], self.per["na"] = torch.as_tensor(nb_), torch.as_tensor(na_)
+        a2b = -np.ones(len(self.P0), np.int64)
+        a2b[na_] = nb_
+        self.a2b = a2b
+        b2a = -np.ones(len(self.P0), np.int64)
+        b2a[nb_] = na_
+        self.b2a = b2a
+        vid = {int(f): v for v, f in enumerate(self.vfine)}
+        self.slave_v = {}
+        for v in range(self.nv):
+            f = int(self.vfine[v])
+            if a2b[f] >= 0:
+                self.slave_v[v] = vid[int(a2b[f])]
+                self.vkind[v] = "slave"
+        self.slave_e = {}                          # slave edge -> (master edge, reversed orientation)
+        for k, e in enumerate(self.edges):
+            m = a2b[e["ids"]]
+            if (m >= 0).all():
+                can = tuple(m.tolist()) if m[0] < m[-1] else tuple(m[::-1].tolist())
+                if can not in self.ekey:
+                    raise ValueError(f"periodic: slave edge {k} has no master edge")
+                self.slave_e[k] = (self.ekey[can], bool(m[0] > m[-1]))
+        self.master_v = {m: s for s, m in self.slave_v.items()}
+        self.master_e = {m: s for s, (m, _) in self.slave_e.items()}
+        P0 = self.P0
+        mis = float(np.linalg.norm(P0[nb_] @ np.asarray(cfg["R"]).T - P0[na_], axis=1).max())
+        self.per_info = {"nodes": int(len(na_)), "vertices": len(self.slave_v), "edges": len(self.slave_e),
+                         "angle_deg": cfg.get("angle_deg"), "axis": cfg.get("axis"),
+                         "start_mismatch": mis}
+
+    def _periodic_init(self, mode):
+        """Start of a coupled structure whose two sides do not match yet: 'master' keeps side b and
+        rotates it onto a; 'mean' first moves every movable master vertex half way to R^T of its slave
+        (onto its surface / curve), so both sides share the change."""
+        if self.per is None or mode != "mean":
+            return
+        Rt = self.per["R"].numpy()
+        for w, v in self.slave_v.items():
+            tgt = 0.5 * (self.P0[self.vfine[v]] + self.P0[self.vfine[w]] @ Rt)
+            if self.vkind[v] in ("inner", "surface"):
+                i = self.slot_of_free[v]
+                self.xv[i] = (torch.as_tensor(tgt) - self.V0[v]) / self.hv[v]
+            elif self.vkind[v] == "curve":
+                c, s0 = self.vert_chain[v]
+                pts, sig = self.chains[c]["pts"], self.chains[c]["sigma"]
+                A, B = pts[:-1], pts[1:]
+                d = B - A
+                t = np.clip(((tgt - A) * d).sum(1) / np.maximum((d * d).sum(1), 1e-300), 0, 1)
+                Q = A + d * t[:, None]
+                j = int(np.argmin(((Q - tgt) ** 2).sum(1)))
+                s1 = sig[j] + t[j] * (sig[j + 1] - sig[j])
+                # nearest copy of a closed chain
+                i = int(np.flatnonzero(self.curve_v == v)[0])
+                self.xs[i] = float(s1 - s0) / float(self.hv[v])
+
+    def _rot_rows(self, Z, rows=None):
+        """Z with the slave rows (all, or those of the bool mask over the fine nodes) = R Z[master]."""
+        if self.per is None:
+            return Z
+        na, nb = self.per["na"], self.per["nb"]
+        if rows is not None:
+            m = torch.as_tensor(rows)[na]
+            na, nb = na[m], nb[m]
+        if not len(na):
+            return Z
+        return Z.index_put((na,), Z[nb] @ self.per["Rt"])
+
+    def periodic_mismatch(self, Y):
+        """max |R y_b - y_a| over the coupled node pairs (0 without coupling)."""
+        if self.per is None:
+            return 0.0
+        Yn = Y.detach() if torch.is_tensor(Y) else torch.as_tensor(Y)
+        return float((Yn[self.per["nb"]] @ self.per["Rt"] - Yn[self.per["na"]]).norm(dim=-1).max())
+
+    def _pclose(self, z):
+        """mask / weights over the fine nodes closed under master -> slave."""
+        if self.per is None:
+            return z
+        z = z.copy()
+        na, nb = self.per["na"].numpy(), self.per["nb"].numpy()
+        z[na] = np.maximum(z[na], z[nb])
+        return z
+
     def _chains(self):
         """Feature curves: feature edges joined through curve vertices. Per chain a dense polyline with
         arc-length parameter sigma (closed chains tiled over [-L, 2L] so a slide across the seam stays
@@ -381,6 +481,7 @@ class BlockModel:
                 offset += ss[-1]
             P_ = np.concatenate(pts)
             S_ = np.concatenate(sig)
+            P_ = self._onto_curve(P_, self.edges[k0]["tags"])
             L = float(S_[-1])
             if closed:
                 P_ = np.concatenate([P_[:-1], P_, P_[1:]])
@@ -388,6 +489,22 @@ class BlockModel:
             self.chains.append({"edges": seq, "closed": closed, "L": L, "pts": P_, "sigma": S_})
         # the wrap of a closed chain is resolved per edge: an edge end is its own stored sigma plus the
         # vertex's slide, never the vertex's representative sigma
+
+    def _onto_curve(self, X, tags, iters=8):
+        """Points of a feature curve between the given (exact) surfaces of its tags, by alternating
+        projection (the dense curve is a cubic through the start nodes: on a coarse edge of a curved
+        surface it leaves the surface by up to ~h^2 / R between the nodes). Needs a given surface for at
+        least one of the two tags (the other may be the refined start boundary, exact for a plane);
+        unchanged otherwise."""
+        tags = sorted(t for t in tags if t is not None)
+        if len(tags) != 2 or not any(self.surface_source.get(t) == "given" for t in tags):
+            return X
+        Y = X.copy()
+        for _ in range(iters):
+            for t in tags:
+                Y = self.surf[t].project(Y)[0]
+        Y[0], Y[-1] = X[0], X[-1]
+        return Y
 
     def _surfaces(self, r, given):
         """Per tag the refined triangulated start boundary, or the given reference triangles {tag: (A, B, C)}."""
@@ -426,6 +543,13 @@ class BlockModel:
                         par[rb] = pa ^ pb ^ want
                     elif (pa ^ pb) != want:
                         bad.add(ra)
+        for ks, (km, rv) in (getattr(self, "slave_e", None) or {}).items():
+            (ra, pa), (rb, pb) = find(km), find(ks)
+            if ra != rb:
+                parent[rb] = ra
+                par[rb] = pa ^ pb ^ int(rv)
+            elif (pa ^ pb) != int(rv):
+                bad.add(ra)
         roots = {}
         self.edge_sheet = np.zeros(len(self.edges), np.int64)
         self.edge_sign = np.ones(len(self.edges))
@@ -519,6 +643,9 @@ class BlockModel:
             b_ = level == 3
             Z[b_] = self.P0[b_] - Y[b_]
             self.Zoff = torch.as_tensor(np.where((level >= 2)[:, None], Z, 0.0), dtype=DT)
+        if self.per is not None:
+            lv = torch.as_tensor(level >= 2)
+            self.Zoff = self._rot_rows(self.Zoff, rows=lv.numpy())
 
     def _edge_batch(self):
         """All edges padded into one batch (t0 padded with 1)."""
@@ -571,6 +698,9 @@ class BlockModel:
                 ii = f["ids"][1:-1, 1:-1].ravel()
                 tag[ii] = self.tag_index[f["tag"]]
                 stage[ii] = 2
+        if self.per is not None:
+            tag[self.per["na"].numpy()] = -1
+            stage[self.per["na"].numpy()] = -1
         self.ptag, self.pstage = tag, stage
         self.tag_list = tags
         # boundary quads (chord error control): node ids and tag index
@@ -644,7 +774,9 @@ class BlockModel:
         self.V0 = torch.as_tensor(V0, dtype=DT)
         self.free_v = np.array([v for v in range(self.nv) if self.vkind[v] in ("inner", "surface")], np.int64)
         self.curve_v = np.array([v for v in range(self.nv) if self.vkind[v] == "curve"], np.int64)
-        self.free_e = np.array([k for k, e in enumerate(self.edges) if e["kind"] in ("inner", "surface")], np.int64)
+        slave_e = getattr(self, "slave_e", None) or {}
+        self.free_e = np.array([k for k, e in enumerate(self.edges) if e["kind"] in ("inner", "surface")
+                                and k not in slave_e], np.int64)
         hv = np.full(self.nv, np.inf)
         he = np.full(len(self.edges), np.inf)
         vid = {int(f): v for v, f in enumerate(self.vfine)}
@@ -735,6 +867,13 @@ class BlockModel:
             V = V.index_put((self.curve_v_t,), Q)
         return V
 
+    def _slave_vertices(self, V):
+        if self.per is None or not self.slave_v:
+            return V
+        s = torch.as_tensor(list(self.slave_v.keys()), dtype=torch.long)
+        m = torch.as_tensor(list(self.slave_v.values()), dtype=torch.long)
+        return V.index_put((s,), V[m] @ self.per["Rt"])
+
     def edge_nodes(self, V):
         """Interior nodes of all edges, in the order of self.E_ids."""
         dV = V - self.V0
@@ -771,17 +910,23 @@ class BlockModel:
         if self.R is not None and len(sv):
             fv = self.vfine_t[sv]
             V = V.index_put((sv,), self._onto_plane(V[sv], self.R[fv], self.N[fv]))
+        V = self._slave_vertices(V)
         Z = self.Zoff.index_put((self.vfine_t,), V)
         Xe = self.edge_nodes(V)
         if self.R is not None:
             Xe = self._onto_plane(Xe, self.R[self.E_ids], self.N[self.E_ids])
         Z = Z.index_put((self.E_ids,), Xe)
+        if self.per is not None:
+            Z = self._rot_rows(Z, rows=self.level <= 1)
         if self.R is not None and len(self.bf_rows):
             Yf = _SpMM.apply(self.Mf_np, self.MfT_np, Z)
             r = self.bf_rows
             corr = -self.N[r] * (self.N[r] * (Yf - self.R[r])).sum(-1, keepdim=True)
             Z = Z.index_put((r,), Z[r] + corr)
-        return _SpMM.apply(self.M_np, self.MT_np, Z)
+        if self.per is not None:
+            Z = self._rot_rows(Z, rows=self.level == 2)
+        Y = _SpMM.apply(self.M_np, self.MT_np, Z)
+        return self._rot_rows(Y) if self.per is not None else Y
 
     def reproject(self, reset_vertices: bool = True, rows=None):
         """Closest points R and normals N on the surfaces for the current dofs, stage by stage (vertices,
@@ -825,6 +970,9 @@ class BlockModel:
                     slot = torch.as_tensor([self.slot_of_free[int(v)] for v in sv.tolist()], dtype=torch.long)
                     if len(fv):
                         self.xv[slot] = (torch.as_tensor(Rn[fv]) - self.V0[sv]) / self.hv[sv, None]
+        if self.per is not None:
+            R[self.per["na"]] = R[self.per["nb"]] @ self.per["Rt"]
+            N[self.per["na"]] = N[self.per["nb"]] @ self.per["Rt"]
         return R
 
     def freeze_projection(self):
@@ -870,9 +1018,13 @@ class BlockModel:
         Mp = self._pattern()
         nodes = np.unique(self.H[np.asarray(cells, np.int64)].ravel())
         cols = np.unique(Mp[nodes].indices)
+        if self.per is not None:
+            cols = np.unique(np.r_[cols, self.a2b[cols][self.a2b[cols] >= 0]])
         bp = self._bf_pos[cols]
         if (bp >= 0).any():
             cols = np.unique(np.r_[cols, self._Mfpat[bp[bp >= 0]].indices])
+        if self.per is not None:
+            cols = np.unique(np.r_[cols, self.a2b[cols][self.a2b[cols] >= 0]])
         lv = self.level[cols]
         verts = {self.vid[int(c)] for c in cols[lv == 0]}
         edges = set(np.unique(self._node_edge[cols[lv == 1]]).tolist()) - {-1}
@@ -887,6 +1039,9 @@ class BlockModel:
 
     def free_dofs(self, verts, edges, which=("vertices", "edges")):
         """The movable subset: (vertices with dofs, edges with free bends, sheets of the edges if grading)."""
+        if self.per is not None:
+            verts = np.unique(np.r_[np.asarray(verts, np.int64), [self.slave_v[int(x)] for x in verts if int(x) in self.slave_v]]).astype(np.int64)
+            edges = np.unique(np.r_[np.asarray(edges, np.int64), [self.slave_e[int(x)][0] for x in edges if int(x) in self.slave_e]]).astype(np.int64)
         v = np.intersect1d(verts, np.r_[self.free_v, self.curve_v]) if "vertices" in which else np.zeros(0, np.int64)
         e = np.intersect1d(edges, self.free_e) if "edges" in which else np.zeros(0, np.int64)
         s = np.unique(self.edge_sheet[edges]) if ("grading" in which and len(edges)) else np.zeros(0, np.int64)
@@ -905,12 +1060,20 @@ class BlockModel:
             ek |= set(np.flatnonzero(np.isin(self.edge_v[:, 0], verts) | np.isin(self.edge_v[:, 1], verts)).tolist())
         for s in sheets:
             ek |= set(self._sheet_edges[int(s)].tolist())
+        if self.per is not None:
+            for v in list(verts):
+                if int(v) in self.master_v:
+                    w = self.master_v[int(v)]
+                    ek |= set(np.flatnonzero((self.edge_v[:, 0] == w) | (self.edge_v[:, 1] == w)).tolist())
         for k in ek:
             z[self.edges[k]["ids"][1:-1]] = 1
+        z = self._pclose(z)
         if len(self.bf_rows):
             zf = self._Mfpat @ z
             z[self.bf_rows.numpy()[zf > 0]] = 1
-        return (Mp @ z > 0) | (z > 0)
+        z = self._pclose(z)
+        y = ((Mp @ z > 0) | (z > 0)).astype(float)
+        return self._pclose(y) > 0
 
     def cells_of_nodes(self, mask):
         self._pattern()

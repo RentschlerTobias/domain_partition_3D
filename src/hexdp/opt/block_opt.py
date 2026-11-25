@@ -724,12 +724,14 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     q_input["chord_max"], q_end["chord_max"] = float(model.chord0.max()), ch_end
     q_ref = q_start if coupled else q_input
     accepted = (q_end["inverted"], -q_end["min_sj"]) < (q_ref["inverted"], -q_ref["min_sj"])
+    chord_rejected = None
     if ch_end > float(model.chord0.max()) * 1.1 + 1e-12 * model.scale:
         accepted = False                                  # Hausdorff guard (boundary chord error +10 %)
+        chord_rejected = f"boundary chord error {ch_end:.3g} > 1.1 x the input {float(model.chord0.max()):.3g}"
     if coupled:
         q_end["periodic_mismatch"] = model.periodic_mismatch(Y)
     return {"Y": Y if accepted else (Y0 if coupled else torch.as_tensor(model.P0)), "accepted": bool(accepted),
-            "coupled": coupled, "input": q_input,
+            "coupled": coupled, "input": q_input, **({"rejected": chord_rejected} if chord_rejected else {}),
             "start_fill": q_start, "result": q_end, "iterations": it_total, "backtracks": n_back,
             "time_s": round(time.time() - t_start, 2), "log": log, "mode": mode,
             "stop_reason": stop["reason"] or "iterations", "local_after_untangle": stop.get("local_after_untangle"), "local_s": stop["local_s"], "global_s": stop["global_s"],
@@ -814,7 +816,9 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
                 Yf = torch.where(torch.as_tensor(touched)[:, None], Yf, torch.as_tensor(model.P0))
             q = quality(Yf.numpy(), model.H)
             hf = hausdorff(model, Yf)["max"] / max(h0["max"], 1e-300)
-            if q["inverted"] == 0 and q["min_sj"] > res["input"]["min_sj"] and hf <= 1.0 + float(p.get("hausdorff_max", 0.10)):
+            ch_f = float(model.chord_error(Yf, exact=True).max())
+            if (q["inverted"] == 0 and q["min_sj"] > res["input"]["min_sj"] and hf <= 1.0 + float(p.get("hausdorff_max", 0.10))
+                    and ch_f <= float(model.chord0.max()) * 1.1 + 1e-12 * model.scale):
                 Y, res["accepted"], res["result"], res["backoff"] = Yf, True, q, f
                 res["hausdorff"]["after"], res["hausdorff"]["ratio"] = hf * h0["max"], hf
                 break

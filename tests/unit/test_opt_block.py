@@ -255,3 +255,28 @@ def test_local_untangles_a_tangled_start():
                              verbose=False, threads=2)
     sj1 = _sj_cells(out.fine_points, bs)
     assert rep["accepted"] and (sj1 > 0).all() and rep["rounds"] >= 1
+
+
+def test_tangled_start_global_with_active_sets():
+    """tangled start, tangled_start=global: the global untangling (active cells only) first, then local
+    rounds, then the improve on the active cells; ends valid and better than the start"""
+    bs = _box_nb(nb=4, n=2, vert=(1, 1, 1), move=(0.9, 0.85, 0.8))
+    sj0 = _sj_cells(bs.fine_points, bs)
+    assert sj0.min() < 0
+    out, rep = block_opt.run(bs, {"mode": "local_then_global", "time_limit": 60, "iterations": 40,
+                                  "tangled_start": "global", "untangle_active": 0.3, "improve_active": 0.5,
+                                  "hausdorff_max": 1e6}, verbose=False, threads=2)
+    sj1 = _sj_cells(out.fine_points, bs)
+    assert rep["accepted"] and (sj1 > 0).all() and rep["untangle_s"] is not None
+    assert rep["result"]["inverted"] == 0
+
+
+def test_local_untangle_round_reduces_inverted():
+    """a tangled start, local mode with tangled rounds only (no global untangling time left): the
+    regularised untangling on the region removes inverted cells and the round is accepted"""
+    bs = _box_nb(nb=4, n=2, vert=(1, 1, 1), move=(0.9, 0.85, 0.8))
+    inv0 = int((_sj_cells(bs.fine_points, bs) <= 0).sum())
+    _, rep = block_opt.run(bs, {"mode": "local", "time_limit": 60, "local_rounds": 3, "local_stall_rounds": 3,
+                                "local_untangle": True, "hausdorff_max": 1e6}, verbose=False, threads=2)
+    assert rep["local"][0]["untangle"] and any(r["accepted"] for r in rep["local"] if r.get("untangle"))
+    assert rep["result"]["inverted"] < inv0

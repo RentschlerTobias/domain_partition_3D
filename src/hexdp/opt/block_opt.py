@@ -154,9 +154,12 @@ DEFAULTS = {
     # the Jacobians and their backward pass dominate an evaluation, the far, good cells cannot fold within
     # the few steps between two re-projections, where the active set and the best state use every cell
     "untangle_active": 0.0,
+    # improve phase: gradient of the TMOP mean + hinge on the cells below this sJ only (re-selected at every
+    # re-projection; 0 = all cells); validity, minimum and floor are still checked on every cell (no grad)
+    "improve_active": 0.0,
     # local modes on a tangled start: 'local' = max-min rounds first (no valid cell may tangle), 'global' =
     # the global untangling first, then the local rounds on the untangled structure, then the global improve
-    "tangled_start": "local", "untangle_share": 0.5,
+    "tangled_start": "local", "untangle_share": 0.5, "untangled_local_share": 0.5,
 }
 
 MODES = ("global", "local", "local_then_global")
@@ -588,30 +591,38 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         g = torch.cat([x.grad.reshape(-1) if x.grad is not None else torch.zeros(n, dtype=DT)
                        for x, n in zip(params, sizes)]) if grad else None
         smin = sj.detach().min(1).values
+        tau_min = float(tmop.det3(T.detach()).min())
+        if ai is not None and act.get("barrier"):
+            # the improve phase: validity and the minimum on every cell (the step must not tangle a far cell)
+            with torch.no_grad():
+                Af = tmop.corner_jacobians(Y.detach()[H])
+                smin = tmop.scaled_jacobian(Af).min(1).values
+                tau_min = float(tmop.det3(Af @ Winv).min())
         drift = 0.0
         if model.R is not None:
             pr = model.proj_rows
             drift = float(((Y.detach()[pr] - model.Y_r[pr]).norm(dim=-1) / model.h_node[pr]).max()) if len(pr) else 0.0
-        info = {"loss": float(loss.detach()), "tau_min": float(tmop.det3(T.detach()).min()), "drift": drift,
+        info = {"loss": float(loss.detach()), "tau_min": tau_min, "drift": drift,
                 "inverted": int((smin <= 0).sum()), "min_sj": float(smin.min())}
         return info, g
 
     def full_key(info):
-        """(-inverted, min sJ) over every cell (the objective's info covers the active cells only)."""
-        if act["idx"] is None:
+        """(-inverted, min sJ) over every cell (the untangling's info covers the active cells only)."""
+        if act["idx"] is None or act.get("barrier"):
             return key(info)
         with torch.no_grad():
             sjc = cell_sj(model, model.fill())
         return (-int((sjc <= 0).sum()), float(sjc.min()))
 
-    def set_active(on):
-        if not on or float(p["untangle_active"]) <= 0:
-            act["idx"] = None
+    def set_active(barrier):
+        thr = float(p["improve_active"] if barrier else p["untangle_active"])
+        act["idx"], act["barrier"] = None, barrier
+        if thr <= 0:
             return
-        act["idx"] = None
         with torch.no_grad():
             sjc = cell_sj(model, model.fill())
-        act["idx"] = torch.as_tensor(np.flatnonzero(sjc.numpy() < float(p["untangle_active"])))
+        ii = np.flatnonzero(sjc.numpy() < thr)
+        act["idx"] = torch.as_tensor(ii) if len(ii) else None      # nothing below: every cell
 
     def key(info):
         return (-info["inverted"], info["min_sj"])
@@ -636,7 +647,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         eps = eps_fn(None)
         if best is not None and barrier:
             retarget()
-        set_active(not barrier)
+        set_active(barrier)
         info, g = objective(eps, name)
         kf = full_key(info)
         if best is None or kf > best[0]:
@@ -663,14 +674,14 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
             if stop_untangled and info["inverted"] == 0 and info["tau_min"] > 0:
                 if full_key(info)[0] == 0:
                     break
-                set_active(True)                         # untangled on the active set only: widen it
+                set_active(False)                        # untangled on the active set only: widen it
                 info, g = objective(eps, name)
                 opt.reset()
             if it and it - last_rp >= every:
                 last_rp = it
                 model.reproject()
                 x = get_x()
-                set_active(not barrier)
+                set_active(barrier)
                 info, g = objective(eps, name)
                 opt.reset()
                 # only re-projected states are real (every boundary node on its surface): the best is taken here
@@ -730,7 +741,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                       f"best {best[0][1]:.4f} t {time.time() - t_start:.0f}s", flush=True)
                 log.append({"phase": "improve" if barrier else "untangle", "it": it, **info})
         model.reproject()
-        set_active(False)
+        act["idx"] = None
         info, _ = objective(eps, name, grad=False)
         if key(info) > best[0]:
             best = (key(info), model.state())
@@ -781,9 +792,10 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                   tmax=max(p["time_limit"] * sh, el + sh * (p["time_limit"] - el)))
         model.set_state(best[1])
         stop["untangle_s"] = round(time.time() - t_g, 2)
-        if skip_local and best[0][0] == 0 and time.time() - t_start < 0.8 * float(p["time_limit"]):
-            # untangled: the local max-min rounds (half the rest), then the global improve below
-            p2 = dict(p, local_time=0.5 * (float(p["time_limit"]) - (time.time() - t_start)), mode="local",
+        if (skip_local and best[0][0] == 0 and float(p["untangled_local_share"]) > 0
+                and time.time() - t_start < 0.8 * float(p["time_limit"])):
+            # untangled: the local max-min rounds (a share of the rest), then the global improve below
+            p2 = dict(p, local_time=float(p["untangled_local_share"]) * (float(p["time_limit"]) - (time.time() - t_start)), mode="local",
                       local_untangle=False)
             model.freeze_projection()
             t_l = time.time()
@@ -1041,10 +1053,14 @@ class BlockOptOp:
         "local_untangle_cells": ParamSpec(256, "local: inverted cells selected per tangled round", lower=1),
         "untangle_active": ParamSpec(0.0, "global untangling on the cells below this sJ only (re-selected at every "
                                      "re-projection; 0 = all cells)", lower=0),
+        "improve_active": ParamSpec(0.0, "global improve: gradient on the cells below this sJ only (re-selected at "
+                                    "every re-projection; validity checked on all cells; 0 = all cells)", lower=0),
         "tangled_start": ParamSpec("local", "local modes on a tangled start: local (max-min rounds first) or global "
                                    "(the global untangling first, then local rounds, then the global improve)",
                                    choices=("local", "global")),
         "untangle_share": ParamSpec(0.5, "share of the remaining time the global untangling may use", lower=0),
+        "untangled_local_share": ParamSpec(0.5, "tangled_start global: share of the time left after the untangling "
+                                           "for local max-min rounds before the global improve (0 = none)", lower=0),
         "threads": ParamSpec(0, "torch threads (0 = the job's cores)", lower=0),
         "surfaces": ParamSpec("auto", "reference surfaces: auto (exact geometry left by the strategy, e.g. the "
                               "dtoo_rotor sampling, else the start boundary) or start", choices=("auto", "start")),

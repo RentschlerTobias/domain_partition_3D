@@ -280,3 +280,11 @@ def test_local_untangle_round_reduces_inverted():
                                 "local_untangle": True, "hausdorff_max": 1e6}, verbose=False, threads=2)
     assert rep["local"][0]["untangle"] and any(r["accepted"] for r in rep["local"] if r.get("untangle"))
     assert rep["result"]["inverted"] < inv0
+
+
+def test_untangled_guard_factor_reported():
+    """an untangled tangled start is judged with the untangled_guard factor (reported in the result)"""
+    bs = _box_nb(nb=3, n=2, vert=(1, 1, 1), move=(0.9, 0.85, 0.8))
+    _, rep = block_opt.run(bs, {"mode": "global", "time_limit": 30, "iterations": 10, "untangled_guard": 0.7},
+                           verbose=False, threads=2)
+    assert rep["result"]["inverted"] == 0 and rep["guard_factor"] == 1.7

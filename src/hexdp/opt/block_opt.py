@@ -154,7 +154,8 @@ DEFAULTS = {
     # the Jacobians and their backward pass dominate an evaluation, the far, good cells cannot fold within
     # the few steps between two re-projections, where the active set and the best state use every cell
     "untangle_active": 0.0,
-    "local_backoff": 4,                                # halvings start -> solution when a round's end check fails
+    "local_backoff": 4,
+    "untangled_guard": 0.5,                            # Hausdorff / chord guard (1 + this) x input for an untangled tangled input                                # halvings start -> solution when a round's end check fails
     # improve phase: gradient of the TMOP mean + hinge on the cells below this sJ only (re-selected at every
     # re-projection; 0 = all cells); validity, minimum and floor are still checked on every cell (no grad)
     "improve_active": 0.0,
@@ -874,9 +875,12 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     q_ref = q_start if coupled else q_input
     accepted = (q_end["inverted"], -q_end["min_sj"]) < (q_ref["inverted"], -q_ref["min_sj"])
     chord_rejected = None
-    if ch_end > float(model.chord0.max()) * 1.1 + 1e-12 * model.scale:
-        accepted = False                                  # Hausdorff guard (boundary chord error +10 %)
-        chord_rejected = f"boundary chord error {ch_end:.3g} > 1.1 x the input {float(model.chord0.max()):.3g}"
+    # Hausdorff guard (boundary chord error +10 %); a result that untangles a tangled input may use
+    # untangled_guard (the tangled input's boundary is no reference worth keeping at 10 %)
+    g_ch = 1.0 + (float(p["untangled_guard"]) if (q_ref["inverted"] > 0 and q_end["inverted"] == 0) else 0.1)
+    if ch_end > float(model.chord0.max()) * g_ch + 1e-12 * model.scale:
+        accepted = False
+        chord_rejected = f"boundary chord error {ch_end:.3g} > {g_ch:.2f} x the input {float(model.chord0.max()):.3g}"
     if coupled:
         q_end["periodic_mismatch"] = model.periodic_mismatch(Y)
     return {"Y": Y if accepted else (Y0 if coupled else torch.as_tensor(model.P0)), "accepted": bool(accepted),
@@ -945,7 +949,12 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
                         "per_tag_before": h0["per_tag"], "per_tag_after": h1["per_tag"]}
     res["model"] = model.info
     res["surfaces"] = src
-    if res["accepted"] and res["hausdorff"]["ratio"] > 1.0 + float(p.get("hausdorff_max", 0.10)):
+    ref = res["start_fill"] if res["coupled"] else res["input"]
+    untangled = ref["inverted"] > 0 and res["result"]["inverted"] == 0
+    h_max = float(p.get("untangled_guard", DEFAULTS["untangled_guard"])) if untangled else float(p.get("hausdorff_max", 0.10))
+    g_ch = 1.0 + (float(p.get("untangled_guard", DEFAULTS["untangled_guard"])) if untangled else 0.1)
+    res["guard_factor"] = 1.0 + h_max
+    if res["accepted"] and res["hausdorff"]["ratio"] > 1.0 + h_max:
         res["accepted"] = False                      # two-sided Hausdorff guard: keep the input
         res["rejected"] = f"Hausdorff {res['hausdorff']['ratio']:.3f} x the input"
     res["total_s"] = round(time.time() - t0, 2)
@@ -966,8 +975,8 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
             q = quality(Yf.numpy(), model.H)
             hf = hausdorff(model, Yf)["max"] / max(h0["max"], 1e-300)
             ch_f = float(model.chord_error(Yf, exact=True).max())
-            if (q["inverted"] == 0 and q["min_sj"] > res["input"]["min_sj"] and hf <= 1.0 + float(p.get("hausdorff_max", 0.10))
-                    and ch_f <= float(model.chord0.max()) * 1.1 + 1e-12 * model.scale):
+            if (q["inverted"] == 0 and q["min_sj"] > res["input"]["min_sj"] and hf <= 1.0 + h_max
+                    and ch_f <= float(model.chord0.max()) * g_ch + 1e-12 * model.scale):
                 Y, res["accepted"], res["result"], res["backoff"] = Yf, True, q, f
                 res["hausdorff"]["after"], res["hausdorff"]["ratio"] = hf * h0["max"], hf
                 break
@@ -1051,6 +1060,8 @@ class BlockOptOp:
         "w_samples": ParamSpec(0.0, "weight of the surface->mesh sample term (0 = off; the acceptance guard with "
                                "back-off bounds the Hausdorff distance)", lower=0),
         "hausdorff_max": ParamSpec(0.10, "acceptance: two-sided Hausdorff at most (1 + this) x the input", lower=0),
+        "untangled_guard": ParamSpec(0.5, "acceptance when the input is tangled and the result is not: Hausdorff and "
+                                     "boundary chord error at most (1 + this) x the input", lower=0),
         "mode": ParamSpec("global", "global: all dofs, TMOP mean + adaptive sJ hinge; local: worst-k max-min "
                           "rounds on the dofs that influence the worst cells (rest frozen bit-identical); "
                           "local_then_global: local first, then global with the remaining time", choices=MODES),

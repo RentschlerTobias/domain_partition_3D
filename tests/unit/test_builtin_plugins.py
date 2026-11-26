@@ -40,7 +40,7 @@ def box(tmp_path_factory):
 def test_applicable_says_what_is_missing(box):
     cad, msh = box
     ah = AlgoHexStrategy().applicable(cad, [])
-    assert not ah.ok and "dtOO .msh input" in ah.missing
+    assert ah.ok and ah.value < 0.4 and any("tet_prep brep" in r for r in ah.reasons)   # a CAD solid: needs roles
     assert AlgoHexStrategy().applicable(msh, []).ok
     sw = SweepStrategy().applicable(cad, [])
     assert sw.ok and sw.value < 0.2 and any("sweep feature" in m for m in sw.missing)

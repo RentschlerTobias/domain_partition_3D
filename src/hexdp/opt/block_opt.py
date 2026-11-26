@@ -145,6 +145,18 @@ DEFAULTS = {
     "local_dofs": ("vertices", "edges", "grading"), "local_iters": 25, "local_betas": (100.0, 300.0, 1000.0, 3000.0),
     "local_rounds": 200, "local_stall_rounds": 2, "local_tol": 1e-3, "local_floor": 0.0, "local_band": 1.0,
     "w_local_mu": 0.01, "w_guard": 100.0, "local_time": 0.0,
+    # tangled rounds (the selected region has inverted cells): select up to local_untangle_cells inverted
+    # cells, minimise the hinge sum relu(untangle_target - sJ)^2 over the region instead of the soft-min
+    # (the soft-min only lifts the single worst cell and lets valid cells flip), accept on (fewer inverted,
+    # then a higher minimum)
+    "local_untangle": True, "local_untangle_cells": 256, "untangle_target": 0.05,
+    # global untangling on the active cells only (start / last re-projection sJ below this; 0 = all cells):
+    # the Jacobians and their backward pass dominate an evaluation, the far, good cells cannot fold within
+    # the few steps between two re-projections, where the active set and the best state use every cell
+    "untangle_active": 0.0,
+    # local modes on a tangled start: 'local' = max-min rounds first (no valid cell may tangle), 'global' =
+    # the global untangling first, then the local rounds on the untangled structure, then the global improve
+    "tangled_start": "local", "untangle_share": 0.5,
 }
 
 MODES = ("global", "local", "local_then_global")
@@ -247,6 +259,9 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             below = order[sjc.numpy()[order] < float(p["local_threshold"])]
             sel = np.unique(np.r_[sel, below[:int(p["local_max_cells"])]])
         sel = np.asarray(sel[:max(int(p["local_max_cells"]), int(p["local_k"]))], np.int64)
+        untangle = bool(p["local_untangle"]) and inv_cur > 0
+        if untangle:                                   # every inverted cell (worst first), up to the cap
+            sel = np.unique(np.r_[sel, order[:min(inv_cur, int(p["local_untangle_cells"]))]]).astype(np.int64)
         verts, edges = model.sources_of_cells(sel, ring)
         fv, fe, fs = model.free_dofs(verts, edges, which)
         idx = torch.as_tensor(model.dof_masks(params, fv, fe, fs), dtype=torch.long)
@@ -257,7 +272,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
         # are guarded: they may not fall below min(start, max(global min + band, local_floor))
         band = float(p["local_band"])
         in_soft = in_aff | (sjc.numpy()[aff] < gmin + band)
-        rec = {"round": rnd, "ring": ring, "cells": len(sel), "soft_cells": int(in_soft.sum()), "dofs": int(len(idx)), "affected_cells": int(len(aff)),
+        rec = {"round": rnd, "ring": ring, "untangle": untangle, "cells": len(sel), "soft_cells": int(in_soft.sum()), "dofs": int(len(idx)), "affected_cells": int(len(aff)),
                "min_before": gmin}
         if not len(idx) or not in_aff.any():
             rec.update(accepted=False, gain=0.0, note="no free dof influences the worst cells")
@@ -278,6 +293,18 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             Y = model.fill()
         sj_a0 = tmop.scaled_jacobian(tmop.corner_jacobians(Y[Ha])).min(1).values
         valid0 = sj_a0 > 0                             # a tangled start: no valid cell may tangle
+        t_u = float(p["untangle_target"])
+        n_t0 = int((~valid0).sum())
+        if untangle and n_t0 == 0:
+            untangle = False                           # the freed region holds no inverted cell
+        eps_u, tau_u = {"v": 0.0}, {"v": 0.0}
+        if untangle:                                   # every affected cell in the objective, no hard guard
+            in_soft[:] = True
+            sel_pos = torch.as_tensor(np.flatnonzero(in_soft))
+            oth_pos = torch.as_tensor(np.zeros(0, np.int64))
+            with torch.no_grad():
+                tau0 = tmop.det3(tmop.corner_jacobians(Y[Ha]) @ Wa)
+            eps_u["v"] = float(max(1e-3, 2 * float((-tau0.min()).clamp(min=0))))
         eps_l = 0.0
         if not bool(valid0.all()):                     # the TMOP term regularised (Garanzha chi) while tangled
             with torch.no_grad():
@@ -300,8 +327,16 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
                 A = tmop.corner_jacobians(Yv[Ha])
                 sj = tmop.scaled_jacobian(A)
                 ss = sj[sel_pos].reshape(-1)
-                soft = -torch.logsumexp(-beta * ss, 0) / beta
-                loss = -soft
+                if untangle:
+                    # the untangling function of Garanzha et al. 2021 on the region: regularised barrier
+                    # with chi(tau, eps), eps continuation below (valid cells may fold on the way)
+                    Tu = A @ Wa
+                    mu_u = tmop.metric(Tu, p["untangle_metric"], eps_u["v"], gamma=p["gamma"])
+                    loss = mu_u.mean()
+                    tau_u["v"] = float(tmop.det3(Tu.detach()).min())
+                else:
+                    soft = -torch.logsumexp(-beta * ss, 0) / beta
+                    loss = -soft
                 if len(oth_pos):
                     cm = sj[oth_pos].min(1).values
                     loss = loss + p["w_guard"] * ((torch.relu(c_oth - cm) / c_scale) ** 2).sum()
@@ -319,23 +354,27 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
                                for x, n in zip(params, sizes)])[idx]
             sjd = sj.detach()
             why = ""
-            if bool(((sjd.min(1).values <= 0) & valid0).any()) or not np.isfinite(float(loss.detach())):
+            if not np.isfinite(float(loss.detach())):
+                why = "tangled"
+            elif not untangle and bool(((sjd.min(1).values <= 0) & valid0).any()):
                 why = "tangled"
             elif len(oth_pos) and not bool((sjd[oth_pos].min(1).values >= c_oth - 1e-12).all()):
                 why = "guard"
-            elif float(sjd[sel_pos].min()) < gref["v"] - 1e-12:
+            elif not untangle and float(sjd[sel_pos].min()) < gref["v"] - 1e-12:
                 why = "guard"                        # the region's minimum never drops below the global one
             elif drift(Yv.detach()) > p_drift["v"]:
                 why = "drift"
+            sjd_last["v"] = sjd.min(1).values
             return {"loss": float(loss.detach()), "ok": not why, "why": why,
                     "min_sel": float(sjd[sel_pos].min()), "min_aff": float(sjd.min())}, g
 
         xs = xfull[idx].clone()
+        sjd_last = {"v": None}
         n_it = 0
         cnt = {"eval": 0, "tangled": 0, "guard": 0, "drift": 0, "armijo": 0, "reproject_fail": 0}
         rp_every = int(p["reproject_every"])
         good = None                                    # last re-projected valid state of this round
-        for beta in p["local_betas"]:
+        for beta in (p["local_betas"][:1] if untangle else p["local_betas"]):
             opt = LBFGS(min(int(p["history"]), 10))
             a_last, drift_seen = 1.0, cnt["drift"]
             info, g = obj(xs, float(beta))
@@ -390,6 +429,23 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
                 xs, g, info = xs + a_ * d, g_new, new
                 a_last = a_ if opt.S else 1.0
                 n_it += 1
+                if untangle:
+                    if tau_u["v"] < 0:
+                        c_min = float(tmop.chi(torch.tensor(tau_u["v"]), eps_u["v"]))
+                        e_new = max(min(eps_u["v"], tmop.untangle_eps(tau_u["v"], 0.1, eps_u["v"], c_min)), 1e-8)
+                    else:
+                        e_new = 1e-8
+                    if e_new != eps_u["v"]:
+                        eps_u["v"] = e_new
+                        info, g = obj(xs, float(beta))
+                        opt.reset()
+                    with torch.no_grad():
+                        n_inv_now = int((sjd_last["v"] <= 0).sum()) if sjd_last["v"] is not None else -1
+                    if n_inv_now == 0:
+                        break                          # the region is untangled: the next round lifts its min
+                if verbose and untangle and it % 5 == 0:
+                    print(f"[block_opt]   untangle it {it} loss {info['loss']:.5g} min {info['min_aff']:.4f} "
+                          f"step {a_:.2g} {cnt} t {time.time() - t_start:.0f}s", flush=True)
         v = xfull.clone()
         v[idx] = xs
         set_x(v)
@@ -399,7 +455,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             Y = model.fill()
         sjn = cell_sj(model, Y)
         inv, gnew = int((sjn <= 0).sum()), float(sjn.min())
-        if (inv > inv_cur or gnew < gmin) and good is not None:
+        if ((-inv, gnew) < (-inv_cur, gmin) if untangle else (inv > inv_cur or gnew < gmin)) and good is not None:
             model.set_state(good[0])                   # the final projection tangled: last good state
             with torch.no_grad():
                 Y = model.fill()
@@ -407,8 +463,13 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             inv, gnew = int((sjn <= 0).sum()), float(sjn.min())
             cnt["fallback"] = 1
         ch = float(model.chord_error(Y, exact=True).max())
-        ok = inv <= inv_cur and gnew >= gmin - 1e-12 and ch <= max(ch_lim, 1e-9 * model.scale)
-        gain = gnew - gmin if ok else 0.0
+        ch_ok = ch <= max(ch_lim, 1e-9 * model.scale)
+        if untangle:                                   # fewer inverted cells, else the same and a higher minimum
+            ok = ch_ok and (-inv, gnew) > (-inv_cur, gmin + 1e-12)
+            gain = (float(inv_cur - inv) + max(gnew - gmin, 0.0)) if ok else 0.0
+        else:
+            ok = inv <= inv_cur and gnew >= gmin - 1e-12 and ch_ok
+            gain = gnew - gmin if ok else 0.0
         rec.update(accepted=ok, gain=gain, min_after=gnew if ok else gmin, iterations=n_it, chord=ch, min_solve=min_solve, **cnt,
                    t=round(time.time() - t_start, 1))
         log.append(rec)
@@ -424,7 +485,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
         else:
             model.set_state(st0)
         if verbose:
-            print(f"[block_opt] local {rnd:3d} ring {ring} cells {len(sel)}/{int(in_soft.sum())} dofs {len(idx)} affected {len(aff)} "
+            print(f"[block_opt] local {rnd:3d}{' U' if untangle else ''} inv {inv_cur} ring {ring} cells {len(sel)}/{int(in_soft.sum())} dofs {len(idx)} affected {len(aff)} "
                   f"min sJ {gmin:.4f} -> {rec['min_after']:.4f} {'ok' if ok else 'rejected'} (solve {min_solve}) it {n_it} {cnt} "
                   f"t {time.time() - t_start:.0f}s", flush=True)
         if gain > float(p["local_tol"]):
@@ -499,16 +560,20 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 x.copy_(v[o:o + n].reshape(x.shape))
                 o += n
 
+    act = {"idx": None}                                # active cells of the untangling (None = all)
+
     def objective(eps, name, grad=True):
         for x in params:
             x.grad = None
         with torch.set_grad_enabled(grad):
             Y = model.fill()
-            A = tmop.corner_jacobians(Y[H])
+            ai = act["idx"]
+            A = tmop.corner_jacobians(Y[H] if ai is None else Y[H[ai]])
             sj = tmop.scaled_jacobian(A)
-            T = A @ Winv
+            T = A @ (Winv if ai is None else Winv[ai])
             mu = tmop.metric(T, name, eps, gamma=p["gamma"])
-            loss = mu.mean() + p["w_hinge"] * (torch.relu(target["t"] - sj) ** 2).sum()
+            # sum / all cells: the full objective's terms of the active cells (same scale, same gradient)
+            loss = mu.sum() / (8 * len(H)) + p["w_hinge"] * (torch.relu(target["t"] - sj) ** 2).sum()
             if p["w_hausdorff"] > 0 and model.Rq is not None:
                 ch = model.chord_error(Y)
                 loss = loss + p["w_hausdorff"] * ((torch.relu(ch - chord_max) / chord_max) ** 2).sum()
@@ -530,6 +595,23 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         info = {"loss": float(loss.detach()), "tau_min": float(tmop.det3(T.detach()).min()), "drift": drift,
                 "inverted": int((smin <= 0).sum()), "min_sj": float(smin.min())}
         return info, g
+
+    def full_key(info):
+        """(-inverted, min sJ) over every cell (the objective's info covers the active cells only)."""
+        if act["idx"] is None:
+            return key(info)
+        with torch.no_grad():
+            sjc = cell_sj(model, model.fill())
+        return (-int((sjc <= 0).sum()), float(sjc.min()))
+
+    def set_active(on):
+        if not on or float(p["untangle_active"]) <= 0:
+            act["idx"] = None
+            return
+        act["idx"] = None
+        with torch.no_grad():
+            sjc = cell_sj(model, model.fill())
+        act["idx"] = torch.as_tensor(np.flatnonzero(sjc.numpy() < float(p["untangle_active"])))
 
     def key(info):
         return (-info["inverted"], info["min_sj"])
@@ -554,9 +636,11 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
         eps = eps_fn(None)
         if best is not None and barrier:
             retarget()
+        set_active(not barrier)
         info, g = objective(eps, name)
-        if best is None or key(info) > best[0]:
-            best = (key(info), model.state())
+        kf = full_key(info)
+        if best is None or kf > best[0]:
+            best = (kf, model.state())
             trace.append((round(time.time() - t_start, 1), best[0][1]) if best[0][0] == 0 else None)
         if barrier:
             retarget()
@@ -577,16 +661,22 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                     stop["reason"] = f"target min sJ {p['stop_sj']} reached"
                     break
             if stop_untangled and info["inverted"] == 0 and info["tau_min"] > 0:
-                break
+                if full_key(info)[0] == 0:
+                    break
+                set_active(True)                         # untangled on the active set only: widen it
+                info, g = objective(eps, name)
+                opt.reset()
             if it and it - last_rp >= every:
                 last_rp = it
                 model.reproject()
                 x = get_x()
+                set_active(not barrier)
                 info, g = objective(eps, name)
                 opt.reset()
                 # only re-projected states are real (every boundary node on its surface): the best is taken here
-                if key(info) > best[0]:
-                    best = (key(info), model.state())
+                kf = full_key(info)
+                if kf > best[0]:
+                    best = (kf, model.state())
                     trace.append((round(time.time() - t_start, 1), best[0][1]) if best[0][0] == 0 else None)
                 if barrier:
                     t_old = target["t"]
@@ -640,6 +730,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                       f"best {best[0][1]:.4f} t {time.time() - t_start:.0f}s", flush=True)
                 log.append({"phase": "improve" if barrier else "untangle", "it": it, **info})
         model.reproject()
+        set_active(False)
         info, _ = objective(eps, name, grad=False)
         if key(info) > best[0]:
             best = (key(info), model.state())
@@ -647,7 +738,12 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
 
     # ---------------- local mode: worst-k max-min on the dofs that influence the worst cells
     local_rep = None
-    if mode != "global":
+    skip_local = mode != "global" and q_start["inverted"] > 0 and p["tangled_start"] == "global"
+    if skip_local:
+        mode_eff = "global"
+        model.reproject()                                  # the untangling needs every tangent plane
+        touched[:] = True
+    elif mode != "global":
         # local max-min also on a tangled start (no valid cell may tangle, the worst rise); what stays
         # tangled goes to the global untangling below
         if True:
@@ -680,9 +776,24 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
                 state["eps"] = max(min(state["eps"], tmop.untangle_eps(info["tau_min"], 0.1, state["eps"], c_min)), 1e-8)
             return state["eps"]
         el = time.time() - t_start
+        sh = float(p["untangle_share"])
         run_phase(p["untangle_metric"], eps_fn, p["untangle_iterations"], barrier=False, stop_untangled=True,
-                  tmax=max(p["time_limit"] / 2, el + 0.5 * (p["time_limit"] - el)))
+                  tmax=max(p["time_limit"] * sh, el + sh * (p["time_limit"] - el)))
         model.set_state(best[1])
+        stop["untangle_s"] = round(time.time() - t_g, 2)
+        if skip_local and best[0][0] == 0 and time.time() - t_start < 0.8 * float(p["time_limit"]):
+            # untangled: the local max-min rounds (half the rest), then the global improve below
+            p2 = dict(p, local_time=0.5 * (float(p["time_limit"]) - (time.time() - t_start)), mode="local",
+                      local_untangle=False)
+            model.freeze_projection()
+            t_l = time.time()
+            local_rep = run_local(model, p2, params, sizes, Winv, chord_max, time.time(), touched, trace, verbose)
+            if local_rep["best"][0] > best[0]:
+                best = local_rep["best"]
+            local_rep.pop("best")
+            stop["local_s"] = round(time.time() - t_l, 2)
+            model.set_state(best[1])
+            model.reproject()
         if best[0][0] < 0 and mode != "global" and time.time() - t_start < 0.9 * float(p["time_limit"]):
             # the untangling stalled with a few tangled cells left: max-min rounds on them
             p2 = dict(p, local_time=float(p["time_limit"]) - (time.time() - t_start), mode="local")
@@ -734,7 +845,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
             "coupled": coupled, "input": q_input, **({"rejected": chord_rejected} if chord_rejected else {}),
             "start_fill": q_start, "result": q_end, "iterations": it_total, "backtracks": n_back,
             "time_s": round(time.time() - t_start, 2), "log": log, "mode": mode,
-            "stop_reason": stop["reason"] or "iterations", "local_after_untangle": stop.get("local_after_untangle"), "local_s": stop["local_s"], "global_s": stop["global_s"],
+            "stop_reason": stop["reason"] or "iterations", "local_after_untangle": stop.get("local_after_untangle"), "local_s": stop["local_s"], "global_s": stop["global_s"], "untangle_s": stop.get("untangle_s"),
             "touched_nodes": int(touched.sum()), "touched": touched, "trace": [t for t in trace if t],
             "t_reach": {str(th): next((t[0] for t in trace if t and t[1] >= th), None) for th in (0.05, 0.08, 0.1)},
             **({"rounds": local_rep["rounds"], "dofs_freed_max": local_rep["dofs_freed_max"],
@@ -925,6 +1036,15 @@ class BlockOptOp:
         "local_tol": ParamSpec(1e-3, "local: min sJ gain per round that counts as progress", lower=0),
         "local_time": ParamSpec(0.0, "local: time limit of the local part (0 = time_limit; local_then_global: "
                                 "half of it)", unit="s", lower=0),
+        "local_untangle": ParamSpec(True, "local: rounds whose region holds inverted cells minimise the regularised "
+                                    "untangling function (Garanzha) on the region instead of the soft-min"),
+        "local_untangle_cells": ParamSpec(256, "local: inverted cells selected per tangled round", lower=1),
+        "untangle_active": ParamSpec(0.0, "global untangling on the cells below this sJ only (re-selected at every "
+                                     "re-projection; 0 = all cells)", lower=0),
+        "tangled_start": ParamSpec("local", "local modes on a tangled start: local (max-min rounds first) or global "
+                                   "(the global untangling first, then local rounds, then the global improve)",
+                                   choices=("local", "global")),
+        "untangle_share": ParamSpec(0.5, "share of the remaining time the global untangling may use", lower=0),
         "threads": ParamSpec(0, "torch threads (0 = the job's cores)", lower=0),
         "surfaces": ParamSpec("auto", "reference surfaces: auto (exact geometry left by the strategy, e.g. the "
                               "dtoo_rotor sampling, else the start boundary) or start", choices=("auto", "start")),

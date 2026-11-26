@@ -288,3 +288,12 @@ def test_untangled_guard_factor_reported():
     _, rep = block_opt.run(bs, {"mode": "global", "time_limit": 30, "iterations": 10, "untangled_guard": 0.7},
                            verbose=False, threads=2)
     assert rep["result"]["inverted"] == 0 and rep["guard_factor"] == 1.7
+
+
+def test_rejected_result_is_not_written():
+    """a result the Hausdorff guard rejects (hausdorff_max < 0: every result) leaves the input unchanged"""
+    bs = _box_nb(nb=3, n=2, vert=(1, 1, 1), move=(0.35, 0.315, 0.28))
+    out, rep = block_opt.run(bs, {"mode": "global", "time_limit": 20, "iterations": 10, "hausdorff_max": -1.0},
+                             verbose=False, threads=2)
+    assert not rep["accepted"] and "rejected" in rep
+    assert np.array_equal(out.fine_points, bs.fine_points)

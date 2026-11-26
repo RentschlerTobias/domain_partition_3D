@@ -884,6 +884,7 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     if coupled:
         q_end["periodic_mismatch"] = model.periodic_mismatch(Y)
     return {"Y": Y if accepted else (Y0 if coupled else torch.as_tensor(model.P0)), "accepted": bool(accepted),
+            "Y_start": Y0 if coupled else torch.as_tensor(model.P0),
             "coupled": coupled, "input": q_input, **({"rejected": chord_rejected} if chord_rejected else {}),
             "start_fill": q_start, "result": q_end, "iterations": it_total, "backtracks": n_back,
             "time_s": round(time.time() - t_start, 2), "log": log, "mode": mode,
@@ -942,6 +943,7 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
         model = BlockModel(bs, periodic=per_cfg, periodic_init=cands[best_m[1]][1], **kw)
     res = optimise(model, verbose=verbose, **p)
     Y = res.pop("Y")
+    Y_start = res.pop("Y_start")
     touched = res.pop("touched")
     res["boundary"] = boundary_deviation(model, Y)
     h0, h1 = hausdorff(model, model.P0), hausdorff(model, Y)
@@ -980,6 +982,10 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
                 Y, res["accepted"], res["result"], res["backoff"] = Yf, True, q, f
                 res["hausdorff"]["after"], res["hausdorff"]["ratio"] = hf * h0["max"], hf
                 break
+    if not res["accepted"]:
+        # a guard rejected the result (and no back-off passed): the start is kept (the coupled start when the
+        # periodic sides are coupled), never the rejected result
+        Y = Y_start
     if per_rep is not None:
         per_rep["mismatch_input"] = model.per_info["start_mismatch"] if model.per_info else None
         per_rep["mismatch_after"] = model.periodic_mismatch(Y) if model.per is not None else None

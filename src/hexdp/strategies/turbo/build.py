@@ -38,6 +38,7 @@ class TurboParams:
     w_curv: float = 1.0
     project_walls: bool = True
     warm_start: bool = False        # warm-start each layer's Winslow from the layer below (off: drifts, see REPORT)
+    c5: dict = field(default_factory=dict)   # options of the c5 layout (layout2d.build_c5), e.g. {"cut": "periodic"}
 
 
 def build_passage(path, roles=None, prm: TurboParams | None = None, log=None) -> tuple[BlockStructure, dict]:
@@ -66,7 +67,8 @@ def build_passage(path, roles=None, prm: TurboParams | None = None, log=None) ->
         for s in s_lev:
             L = make_layer(cad, ps, bg, pg, float(s))
             m = build_layer_mesh(L, prm.topology, prm.counts, w_curv=prm.w_curv, bl_first=prm.bl_first,
-                                 smooth_iters=prm.smooth_iters, X_init=X_prev if prm.warm_start else None)
+                                 smooth_iters=prm.smooth_iters, X_init=X_prev if prm.warm_start else None,
+                                 c5=prm.c5)
             X_prev = m.info.get("X_raw")
             layers.append(L)
             meshes.append(m)

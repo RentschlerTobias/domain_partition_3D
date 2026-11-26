@@ -74,6 +74,7 @@ class Loop:
     a: np.ndarray        # (n+1,) cumulative arc length, closed
     kappa: np.ndarray    # (n,) curvature (smoothed)
     a_te: float
+    u_period: float = 0.0  # period of uv[:, 0] (periodic blade face); uv[:, 0] continuous along the loop
 
     @property
     def L(self):
@@ -82,7 +83,11 @@ class Loop:
     def at(self, a):
         a = np.mod(np.asarray(a, float), self.L)
         Pc = np.vstack([self.P, self.P[:1]])
-        Uc = np.vstack([self.uv, self.uv[:1]])
+        # closing segment last -> first point: on a periodic blade face the along parameter of the first point,
+        # seen from the last one, is one period further (else nodes there interpolate across the whole face)
+        first = self.uv[:1].copy()
+        first[:, 0] += self.u_period
+        Uc = np.vstack([self.uv, first])
         return (np.c_[np.interp(a, self.a, Pc[:, 0]), np.interp(a, self.a, Pc[:, 1])],
                 np.stack([np.interp(a, self.a, Uc[:, c]) for c in range(Uc.shape[1])], -1))
 
@@ -98,12 +103,21 @@ class Loop:
 
 # trailing edge = sharpest turn near max mu (experimental, regressed canada; off) or the point of max mu
 TE_BY_TURN = False
+# "max_mu": the point of largest mu; "chord": the point farthest from the leading edge (the end of the chord: on a
+# staggered blade with a round TE the point of largest mu lies on the side of the TE circle, up to beta_out away
+# from its tip, and the C-grid vertex there leaves a nearly flat cell at the TE)
+TE_POINT = "max_mu"
 
 
-def make_loop(layer: Layer) -> Loop:
+def make_loop(layer: Layer, te_point: str | None = None) -> Loop:
     B, uv = layer.blade, layer.blade_uv
     i_le = int(np.argmin(B[:, 0]))
     B, uv = np.roll(B, -i_le, axis=0), np.roll(uv, -i_le, axis=0)
+    per = float(getattr(layer, "u_period", 0.0))
+    if per > 0:
+        # the roll moved the seam of the periodic along parameter into the loop: make it continuous again
+        uv = uv.copy()
+        uv[:, 0] = np.unwrap(uv[:, 0], period=per)
     a = _cum(B, closed=True)
     # trailing edge: the sharpest turn among the loop points in the last 10 % of the mu range (for a strongly
     # staggered sharp TE the point of largest mu can lie on a blade side, not at the tip)
@@ -113,13 +127,20 @@ def make_loop(layer: Layer) -> Loop:
     v1 = B - np.roll(B, k, 0)
     v2 = np.roll(B, -k, 0) - B
     turn = np.abs(np.arctan2(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0], (v1 * v2).sum(1)))
-    i_te = int(cand[np.argmax(turn[cand])]) if TE_BY_TURN else int(np.argmax(B[:, 0]))
+    if TE_BY_TURN:
+        i_te = int(cand[np.argmax(turn[cand])])
+    elif (te_point or TE_POINT) == "chord":
+        i_te = int(np.argmax(np.linalg.norm(B - B[0], axis=1)))
+    else:
+        i_te = int(np.argmax(B[:, 0]))
     # curvature from a periodic spline over arc length
     Bc = np.vstack([B, B[:1]])
     sp = CubicSpline(a, Bc, bc_type="periodic", axis=0)
     d1, d2 = sp(a[:-1], 1), sp(a[:-1], 2)
     kap = np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) / np.maximum(np.linalg.norm(d1, axis=1) ** 3, 1e-300)
-    return Loop(B, uv, a, kap, float(a[i_te]))
+    if per > 0 and uv[-1, 0] < uv[0, 0]:
+        per = -per                              # loop runs against the along parameter
+    return Loop(B, uv, a, kap, float(a[i_te]), per)
 
 
 def blade_distribution(loop: Loop, a0: float, a1: float, n: int, w_curv: float, clamp: float = 8.0):
@@ -664,14 +685,27 @@ def build_o4_winslow(layer: Layer, cnt: Counts, *, c_le=0.08, c_te=0.92, w_curv=
 
 # ------------------------------------------------------------------------------------------- c5: C-grid + wake
 def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, iters=5000, n_cut=None,
-             tan0=1.0, outer_uniform=1.0, X_init=None, warm_iters=400, te_d=0.0) -> Mesh2D:
+             tan0=1.0, outer_uniform=1.0, X_init=None, warm_iters=400, te_d=0.0, cut="hermite",
+             wake_grading=False, te_point=None) -> Mesh2D:
     """C-grid around the blade with a wake cut from the trailing edge to the outlet: five blocks (two wake
     blocks, lower side, LE cap, upper side). The trailing edge is a block vertex with four cells around it, so a
     sharp (or blunt) trailing edge is meshed without the ~180 degree cells an O-grid needs there. One structured
     grid: i from the outlet (lower half) along the cut to the TE, around the blade (lower side, LE, upper side)
     back to the TE and along the cut to the outlet (upper half); j from blade/cut to the outer loop (lower
-    periodic, inlet, upper periodic). Winslow interior, cut and outer nodes fixed."""
-    loop = make_loop(layer)
+    periodic, inlet, upper periodic). Winslow interior, cut and outer nodes fixed.
+
+    ``cut``: shape of the wake cut. ``hermite``: cubic from the TE (bisector direction) to the outlet middle
+    (axial there). ``periodic``: the cut keeps its relative position between the two periodic sides,
+    theta_cut(mu) = theta_up(mu) - pitch * f(mu), f blended smoothly from its TE value to 1/2 at the outlet;
+    it follows the periodic sides however strongly they turn behind the blade (a Hermite cut with an axial end
+    crosses periodic sides that keep turning, e.g. behind a guide vane), and it never leaves the passage.
+
+    ``outer_uniform``: 1 - the outer nodes of the wake blocks are uniform in mu; 0 - they follow the cut nodes
+    (for ``cut="periodic"``: the same mu as the cut nodes, so the wake j-lines start across the passage).
+    ``wake_grading``: the wall-normal grading (``bl_first``) fades out along the wake cut (quadratically from
+    the TE to uniform at the outlet): the cut is no wall, and thin cells along a curved cut fold.
+    ``te_point``: the TE block vertex, ``max_mu`` (default) or ``chord`` (see ``TE_POINT``)."""
+    loop = make_loop(layer, te_point)
     P = abs(layer.pitch)
     a_is_up = layer.pitch < 0
     mu_out = layer.mu_out
@@ -712,13 +746,22 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     h_te = np.linalg.norm(B[1] - B[0])
     tt = one_sided(n_cut, min(h_te / D, 0.5 / n_cut))
     H = np.c_[2 * tt**3 - 3 * tt**2 + 1, tt**3 - 2 * tt**2 + tt, -2 * tt**3 + 3 * tt**2, tt**3 - tt**2]
-    cut = H[:, :1] * T + H[:, 1:2] * d0 * (tan0 * D) + H[:, 2:3] * W + H[:, 3:4] * np.array([1.0, 0.0]) * D  # TE .. W
+    cut_mode = cut
+    if cut == "periodic":
+        f_te = (th_up(T[0]) - T[1]) / P
+        mu_c = T[0] + tt * (mu_out - T[0])
+        blend = 3 * tt**2 - 2 * tt**3
+        cut = np.c_[mu_c, th_up(mu_c) - P * (f_te + (0.5 - f_te) * blend)]                     # TE .. W
+    else:
+        cut = H[:, :1] * T + H[:, 1:2] * d0 * (tan0 * D) + H[:, 2:3] * W + H[:, 3:4] * np.array([1.0, 0.0]) * D
     S0 = np.vstack([cut[::-1][:-1], B, cut[1:]])                                     # j = 0 row
     # outer row: Cl_t -> (low) Pl_t -> Cl_l -> (inlet) Cu_l -> (up) Pu_t -> Cu_t
     mu_t = T[0]
     ccut = _cum(cut) / _cum(cut)[-1]
     ccut = (1 - outer_uniform) * ccut + outer_uniform * np.linspace(0, 1, len(ccut))
     m_wake = mu_t + ccut[::-1] * (mu_out - mu_t)                                    # mu_out .. mu_t
+    if cut_mode == "periodic" and outer_uniform == 0.0:
+        m_wake = cut[::-1, 0]                       # outer wake nodes at the mu of the cut nodes
     mlow = loop.at(b_low)[0][:, 0]
     mup = loop.at(b_up)[0][::-1][:, 0]
     mu_ll = 0.5 * (mlow[-1] + mup[-1])
@@ -746,10 +789,17 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     X_raw = X.copy()
     if bl_first > 0:
         d = one_sided(nr, bl_first)
+        n_wake = len(cut) - 1
         for i in range(len(X)):
             c = _cum(X[i])
             sp = CubicSpline(c / c[-1], X[i], axis=0)
-            X[i, 1:-1] = sp(d[1:-1])
+            dist = min(i, len(X) - 1 - i)            # 0 .. n_wake on the cut, > n_wake on the blade
+            if wake_grading and dist < n_wake:
+                # the cut is no wall: the wall-normal grading of the blade fades out along the wake
+                w = (dist / n_wake) ** 2              # 0 at the outlet, 1 at the TE
+                X[i, 1:-1] = sp(w * d[1:-1] + (1 - w) * eta[1:-1])
+            else:
+                X[i, 1:-1] = sp(d[1:-1])
     ni = len(X)
     raw = np.arange(ni * (nr + 1)).reshape(ni, nr + 1)
     # merge the two copies of the cut (and the TE): node (i, 0) == (ni - 1 - i, 0) for i < n_cut + 1

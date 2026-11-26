@@ -27,6 +27,7 @@ class Layer:
     pa: np.ndarray              # (m, 2) periodic_a section (mu, theta), increasing mu
     pa_uv: np.ndarray           # (m, 2) periodic_a face parameters
     pitch: float
+    u_period: float = 0.0       # period of the blade along parameter (0: not periodic); blade_uv[:, 0] is unwrapped
 
     @property
     def mu_out(self) -> float:
@@ -99,7 +100,7 @@ def make_layer(cad: Cad, ps: Passage, blade_grid: FaceGrid, pa_grid: FaceGrid, s
         P, puv = P[::-1], puv[::-1]
     # the face may end a hair before/after the channel ends: extend the graph linearly to mu = 0 and mu_out
     P, puv = _extend_graph(P, puv, 0.0, mu[-1])
-    return Layer(s, t, mu, B, buv, P, puv, ps.pitch)
+    return Layer(s, t, mu, B, buv, P, puv, ps.pitch, per if blade_grid.periodic and np.isfinite(U).all() else 0.0)
 
 
 def _wall_loop(cad, ps, wall, n=3000):

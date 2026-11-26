@@ -154,6 +154,7 @@ DEFAULTS = {
     # the Jacobians and their backward pass dominate an evaluation, the far, good cells cannot fold within
     # the few steps between two re-projections, where the active set and the best state use every cell
     "untangle_active": 0.0,
+    "local_backoff": 4,                                # halvings start -> solution when a round's end check fails
     # improve phase: gradient of the TMOP mean + hinge on the cells below this sJ only (re-selected at every
     # re-projection; 0 = all cells); validity, minimum and floor are still checked on every cell (no grad)
     "improve_active": 0.0,
@@ -467,11 +468,33 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             cnt["fallback"] = 1
         ch = float(model.chord_error(Y, exact=True).max())
         ch_ok = ch <= max(ch_lim, 1e-9 * model.scale)
-        if untangle:                                   # fewer inverted cells, else the same and a higher minimum
-            ok = ch_ok and (-inv, gnew) > (-inv_cur, gmin + 1e-12)
+        def round_ok(inv, gnew, ch_ok):
+            if untangle:                               # fewer inverted cells, else the same and a higher minimum
+                return ch_ok and (-inv, gnew) > (-inv_cur, gmin + 1e-12)
+            return inv <= inv_cur and gnew >= gmin - 1e-12 and ch_ok
+        ok = round_ok(inv, gnew, ch_ok)
+        if not ok and n_it and float(p["local_backoff"]) > 0:
+            # the exact re-projection broke the bound (chord) or the minimum: back off along start -> solution
+            v_sol = v.clone()
+            f_ = 1.0
+            for _ in range(int(p["local_backoff"])):
+                f_ *= 0.5
+                model.set_state(st0)
+                model.reproject(rows=amask)
+                set_x(xfull + f_ * (v_sol - xfull))
+                model.reproject(rows=amask)
+                with torch.no_grad():
+                    Yb = model.fill()
+                sjb = cell_sj(model, Yb)
+                inv_b, g_b = int((sjb <= 0).sum()), float(sjb.min())
+                ch_b = float(model.chord_error(Yb, exact=True).max())
+                if round_ok(inv_b, g_b, ch_b <= max(ch_lim, 1e-9 * model.scale)) and g_b > gmin + 1e-12:
+                    ok, sjn, inv, gnew, ch = True, sjb, inv_b, g_b, ch_b
+                    cnt["backoff"] = f_
+                    break
+        if untangle:
             gain = (float(inv_cur - inv) + max(gnew - gmin, 0.0)) if ok else 0.0
         else:
-            ok = inv <= inv_cur and gnew >= gmin - 1e-12 and ch_ok
             gain = gnew - gmin if ok else 0.0
         rec.update(accepted=ok, gain=gain, min_after=gnew if ok else gmin, iterations=n_it, chord=ch, min_solve=min_solve, **cnt,
                    t=round(time.time() - t_start, 1))
@@ -1051,6 +1074,8 @@ class BlockOptOp:
         "local_untangle": ParamSpec(True, "local: rounds whose region holds inverted cells minimise the regularised "
                                     "untangling function (Garanzha) on the region instead of the soft-min"),
         "local_untangle_cells": ParamSpec(256, "local: inverted cells selected per tangled round", lower=1),
+        "local_backoff": ParamSpec(4, "local: halvings along start -> solution when the exact re-projection of a "
+                                   "round breaks the chord bound or the minimum (0 = reject the round)", lower=0),
         "untangle_active": ParamSpec(0.0, "global untangling on the cells below this sJ only (re-selected at every "
                                      "re-projection; 0 = all cells)", lower=0),
         "improve_active": ParamSpec(0.0, "global improve: gradient on the cells below this sJ only (re-selected at "

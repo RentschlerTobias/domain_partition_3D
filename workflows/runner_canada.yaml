@@ -1,0 +1,21 @@
+# hexdp workflow: solid canada runner (full 360 deg hub of revolution with all 4 blades (blades=1: one blade) incl. fillet, blunt trailing edge,
+# no bore) for a structural (FE) analysis, from the dtOO parameters (flat {constValue label: value} json, {} = state
+# E1_12685), composed from building blocks (as runner_tistos.yaml). Geometry: the analytic hub / blade / fillet surfaces of
+# the dtOO machine (ru_mechMesh / ruWithRounding_mechMesh), no dtOO meshing.
+#   hexdp run runner_canada.yaml --set sample=default       # ${HEXDP_DATA}/canada/<sample>/params.json
+#   hexdp batch runner_canada.yaml --each sample=s_00,s_01 --workspace runs
+parameters: {sample: default, r_bore: "0.0", fillet: "true", h: "0.04", blades: "4", untangle: "0"}
+name: runner_canada_${sample}_n${blades}
+geometry: ${HEXDP_DATA}/canada/${sample}/params.json
+strategy:
+  - name: composite
+    params:
+      untangle: "${untangle}"
+      steps:
+        - {id: rotor, use: dtoo_rotor, params: {machine: canada_ru, fillet: "${fillet}", blades: "${blades}"}}
+        - {id: hub_surface, use: band_layout, from: [rotor], params: {h: "${h}"}}
+        - {id: hub, use: revolve_fill, from: [hub_surface], params: {r_bore: "${r_bore}"}}
+        - {id: blades, use: section_sweep, from: [hub_surface, rotor], params: {h: "${h}"}}
+exporters: [vtk, msh]
+resources: {cores: 1, timeout_s: 1800}
+accept: {valid: true}

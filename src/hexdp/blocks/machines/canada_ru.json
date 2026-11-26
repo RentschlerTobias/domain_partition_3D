@@ -1,0 +1,19 @@
+{
+  "comment": "canada kinetic turbine runner (dtOO machine canada, state E1_12685), solid of ru_mechMesh / ruWithRounding_mechMesh: full hub of revolution (r = cV_r_hub) with ONE blade (loops = 1) incl. fillet and blunt trailing edge. Stages: fillet then blade; per stage the patches in cyclic order around the section, patch k of stage 2 continues patch k of stage 1. u/v = surface parameters of the dtOO surface; 'swap': the patch runs along v and outward in u; 'flip_along': traversal reversed.",
+  "case": "/opt/stack/cases/canada/case",
+  "case_env": "HEXDP_CANADA_CASE",
+  "copy": ["machine.xml", "machineSave.xml", "init.xml", "E1_12685.xml", "xml", "geo"],
+  "state": "E1_12685",
+  "r_hub_const": "cV_r_hub",
+  "z_consts": ["cV_ruMech_z_hub_0", "cV_ruMech_z_hub_1"],
+  "nblades_const": "cV_ru_nBlades",
+  "loops": 1,
+  "stages": [
+    [{"label": "aS_ruWithTEWithRoundingRounding_blade_rot", "u": [0.0, 0.5]},
+     {"label": "aS_ruWithTEWithRoundingRounding_blade_rot", "u": [0.5, 1.0]},
+     {"label": "aS_ruWithTEWithRoundingRoundingClose_blade_rot", "swap": true, "flip_along": true}],
+    [{"label": "aS_ruWithTEWithRoundingBlade_blade_rot", "u": [0.0, 0.5]},
+     {"label": "aS_ruWithTEWithRoundingBlade_blade_rot", "u": [0.5, 1.0]},
+     {"label": "aS_ruWithTEWithRoundingBladeTE_blade_rot", "swap": true, "flip_along": true}]
+  ]
+}

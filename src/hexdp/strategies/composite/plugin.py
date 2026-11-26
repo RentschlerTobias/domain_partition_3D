@@ -30,7 +30,9 @@ class CompositeStrategy:
     conforming interfaces. The steps come from the workflow (params.steps)."""
 
     name = "composite"
-    params = {"steps": ParamSpec([], "list of {id, use, from, params}: building blocks in order")}
+    params = {"steps": ParamSpec([], "list of {id, use, from, params}: building blocks in order"),
+              "untangle": ParamSpec(0, "rounds of local untangling of the composed fine mesh (0 = off; boundary nodes "
+                                    "and block corners stay fixed)", lower=0)}
 
     def applicable(self, geo, features):
         return Score(0.3, ["composes building blocks as the workflow lists them (needs params.steps)"])
@@ -60,5 +62,10 @@ class CompositeStrategy:
         if not parts:
             raise ValueError("composite: no step produced a part")
         bs, info = compose(parts)
+        if params.get("untangle"):
+            from hexdp.blocks.untangle import untangle_structure
+            t = time.time()
+            info["untangle"] = untangle_structure(bs, rounds=int(params["untangle"]))
+            ctx.decide("composite", "untangle", [json.dumps(info["untangle"]), f"{time.time() - t:.1f} s"])
         (ctx.workspace / "composite.json").write_text(json.dumps({"steps": log, **info}, indent=1, default=float))
         return bs

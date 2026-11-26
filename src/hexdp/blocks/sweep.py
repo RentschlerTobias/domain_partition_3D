@@ -36,6 +36,9 @@ class SectionSweep:
         "prefix": ParamSpec("blade", "boundary name prefix"),
         "normal_cross": ParamSpec(True, "turn the cross lines from the root grid's direction to the mid-line normal "
                                   "over the first stage"),
+        "narrow_ratio": ParamSpec(0.02, "a first-stage patch whose outer edge is shorter than this share of the "
+                                  "section's outer length (and than half its root edge) is a narrow strip (e.g. a blunt "
+                                  "trailing edge): block corners on it move to its end", lower=0),
     }
 
     def run(self, inputs, params, ctx=None):
@@ -43,7 +46,7 @@ class SectionSweep:
         src = next(v for v in inputs.values() if isinstance(v, dict) and "stages" in v)
         grading = [float(x) for x in str(params["grading"]).split(",")]
         return section_sweep(band, src["stages"], h=params["h"], grading=grading, prefix=params["prefix"],
-                             normal_cross=params["normal_cross"])
+                             normal_cross=params["normal_cross"], narrow_ratio=params["narrow_ratio"])
 
 
 def _region(band, k):
@@ -72,7 +75,39 @@ def _region(band, k):
     return cs, rs
 
 
-def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", normal_cross=True):
+def _length(c):
+    return float(np.linalg.norm(np.diff(c, axis=0), axis=1).sum())
+
+
+def narrow_patches(patches, ratio=0.02):
+    """Patches of the first stage that are narrow strips at the end of the stage: (index, root length) of those whose
+    outer edge (w = 1) is below ``ratio`` of the loop's outer length and below half the root edge - e.g. a blunt trailing
+    edge that is a wide rounded closure at the hub and a thin strip on the blade. A block corner of the root grid that
+    lies on such a strip would make the block side on it collapse; the sweep moves it to the strip's end."""
+    L_end = np.array([_length(np.asarray(f)[:, -1]) for f in patches])
+    L_root = np.array([_length(np.asarray(f)[:, 0]) for f in patches])
+    return [(k, float(L_root[k])) for k in range(len(patches)) if L_end[k] < ratio * L_end.sum()
+            and L_end[k] < 0.5 * L_root[k]]
+
+
+def _respace(PHI, sides, move, npat):
+    """Patch coordinates (patch index + arc fraction) of the boundary nodes after moving the anchor nodes in ``move``
+    ({node: shift}); the other nodes of a side keep their relative spacing between the anchors. ``sides`` =
+    [(nodes in order, anchor positions in it)]. Returns None when the order along a side would be lost."""
+    out = dict(PHI)
+    for nodes, anch in sides:
+        ph = np.unwrap(np.array([PHI[n] for n in nodes]), period=npat)
+        d = np.array([move.get(nodes[a], 0.0) for a in anch])
+        sg = 1.0 if ph[-1] >= ph[0] else -1.0
+        new = ph + np.interp(sg * ph, sg * ph[anch], d)           # np.interp wants increasing abscissae
+        if np.any(np.diff(new) * sg <= 0):
+            return None
+        for n, v in zip(nodes, new):
+            out[n] = v % npat
+    return out
+
+
+def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", normal_cross=True, narrow_ratio=0.02):
     m, C, P, R = band["mesh"], band["columns"], band["period"], band["r"]
     NB = int(band.get("symmetry", 1))
     oi, oj, G2 = m.oi, m.oj, band["G2"]
@@ -138,11 +173,11 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
             ic.append(ic[-1] + int((oi[c + 1] if c + 1 < C else NI) - oi[c]))
         jc = [int(oj[r] - oj[rs[0]]) for r in rs] + [int(oj[rs[-1] + 1] - oj[rs[0]])]
 
-        def side_index(curves, off, ij):
-            pi, t = loc[ij]
+        def side_index(curves, off, ij, locl):
+            pi, t = locl[ij]
             return off[pi] + t * (len(curves[pi]) - 1)
 
-        def reorient(L, curves, w):
+        def reorient(L, curves, w, locl):
             """Turn the interior cross lines (rows jc between the caps) towards the normal of the mid line by the
             weight w: their end points move along the long sides (i = 0, ni-1) to the intersections of the mid-line
             normal at the cross line's middle, blended with the patch-fraction position; the other side nodes keep
@@ -164,9 +199,9 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
             new = L.copy()
             for i_side in (0, ni - 1):
                 # the side as a loop path from the j=0 corner to the j=nj-1 corner (through the side's middle)
-                k0 = side_index(curves, off, (i_side, 0)) % n_lp
-                k1 = side_index(curves, off, (i_side, nj - 1)) % n_lp
-                km = side_index(curves, off, (i_side, nj // 2)) % n_lp
+                k0 = side_index(curves, off, (i_side, 0), locl) % n_lp
+                k1 = side_index(curves, off, (i_side, nj - 1), locl) % n_lp
+                km = side_index(curves, off, (i_side, nj // 2), locl) % n_lp
                 span_f = (k1 - k0) % n_lp
                 fwd = (km - k0) % n_lp <= span_f
                 steps = span_f if fwd else (k0 - k1) % n_lp
@@ -208,12 +243,123 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
                     new[i_side, j] = np.array([np.interp(s_new[j], arc, path3[:, c]) for c in range(3)])
             return new
 
-        def level(faces, r, w=0.0):
+        # narrow strips: root block corners on them move to the strip's end as the strip narrows
+        npat = len(st_k[0])
+        PHI = {ij: pi + t for ij, (pi, t) in loc.items()}
+        sides = [([(0, j) for j in range(nj)], jc), ([(ni - 1, j) for j in range(nj)], jc),
+                 ([(i, 0) for i in range(ni)], ic), ([(i, nj - 1) for i in range(ni)], ic)]
+        sides = [(nodes, list(anch)) for nodes, anch in sides]
+        corners = [(0, 0), (ni - 1, 0), (0, nj - 1), (ni - 1, nj - 1)]
+        anchors = {n for nodes, anch in sides for n in (nodes[a] for a in anch)}
+        strips = narrow_patches(st_k[0], narrow_ratio)
+        root_curves = [f[:, 0] for f in st_k[0]]
+
+        def wrap(d):
+            return (d + npat / 2) % npat - npat / 2
+
+        def tangent_turn(curves):
+            """Cumulative turning angle (rad, signed) along the loop of a level, from patch joint 0, at the sample
+            points: returns (patch coordinate of the samples, turning)."""
+            pts, crd = [], []
+            for k, c in enumerate(curves):
+                pts.append(np.c_[np.unwrap(np.arctan2(c[:, 1], c[:, 0])) * np.hypot(c[0, 0], c[0, 1]), c[:, 2]])
+                crd.append(k + arcfrac(c))
+            seg = np.vstack([np.diff(p, axis=0) for p in pts])
+            crd = np.concatenate([x[:-1] + 0.5 * np.diff(x) for x in crd])    # at the segments' midpoints
+            ang = np.unwrap(np.arctan2(seg[:, 1], seg[:, 0]))
+            return crd, ang
+
+        def turn_at(curves, v, jn):
+            """Patch coordinate on a level where the tangent has turned from the joint jn as much as at the root
+            coordinate v (the same direction), None if it does not reach so far within the patch next to the joint."""
+            def turn(cv, x):
+                crd, ang = tangent_turn(cv)
+                return crd, ang
+            c0, a0 = tangent_turn(root_curves)
+            c1, a1 = tangent_turn(curves)
+            sgn = np.sign(wrap(v - jn))
+            lo, hi = sorted((jn, v if abs(wrap(v - jn)) == abs(v - jn) else jn + wrap(v - jn)))
+
+            def at(crd, ang, x):
+                return np.interp(x % npat, crd, ang)
+            ref = at(c0, a0, jn % npat)
+            want = at(c0, a0, v % npat) - ref
+            if abs(want) < np.radians(10):
+                return None
+            ref1 = at(c1, a1, jn % npat)
+            xs = (jn + sgn * np.linspace(0, 0.5, 400)) % npat
+            if sgn < 0 and jn == 0:
+                xs = (npat + sgn * np.linspace(0, 0.5, 400)) % npat
+            tr = np.array([at(c1, a1, x) for x in xs]) - ref1
+            hit = np.flatnonzero(tr * np.sign(want) >= abs(want))
+            if not len(hit):
+                return None
+            x = jn + sgn * np.linspace(0, 0.5, 400)[hit[0]]
+            return x
+
+        def locations(curves, mu=1.0):
+            """(patch, fraction) of the boundary nodes on a level: the root's, except block corners on a narrow strip
+            move (by the narrowing of the strip) to its nearer end, and the anchor nodes there (where a grid line ends
+            at the patch joint) beyond the joint, on the next patch, as far as the opposite side's nodes of the same
+            rows are from the corner (the rows keep crossing the section instead of fanning into the strip)."""
+            Lq = np.array([_length(c) for c in curves])
+            cum = np.r_[0.0, np.cumsum(Lq)]
+
+            def arc(v):                                         # arc length position of a patch coordinate
+                k = int(np.floor(v)) % npat
+                return cum[k] + (v - np.floor(v)) * Lq[k]
+
+            def coord(sx):                                      # inverse of arc
+                sx = sx % cum[-1]
+                k = int(np.searchsorted(cum, sx, side="right")) - 1
+                return k + (sx - cum[k]) / Lq[k]
+            move = {}
+            for q, L0 in strips:
+                lam = mu * float(np.clip((1 - Lq[q] / L0) / 0.9, 0, 1))
+                if lam <= 0:
+                    continue
+                for c in corners:
+                    dq = wrap(PHI[c] - q - 0.5)                     # signed position inside the strip q .. q + 1
+                    if abs(dq) >= 0.48:
+                        continue
+                    end = q + 1 if dq > 0 else q                     # nearer end of the strip
+                    sgn = 1.0 if dq > 0 else -1.0
+                    move[c] = lam * wrap(end - PHI[c])
+                    opp = (ni - 1 - c[0], c[1])                      # the same cap's other corner
+                    for n in anchors - {c}:
+                        if abs(wrap(PHI[n] - end)) < 0.02:
+                            n_o = (ni - 1 - n[0], n[1]) if n[0] in (0, ni - 1) else n
+                            ell = abs(arc(PHI[opp]) - arc(PHI[n_o])) if n_o in PHI and opp in PHI else 0.0
+                            ell = min(ell, 0.45 * Lq[(q + 1) % npat if dq > 0 else (q - 1) % npat])
+                            tgt = coord(arc(end) + sgn * ell)
+                            move[n] = lam * wrap(tgt - PHI[n])
+            for c in corners:                                        # corners next to a patch joint: keep their turning
+                if c in move:
+                    continue
+                jn = int(round(PHI[c])) % npat
+                if abs(wrap(PHI[c] - jn)) > 0.25 or abs(wrap(PHI[c] - jn)) < 0.003:
+                    continue
+                ph_t = turn_at(curves, PHI[c], jn)
+                if ph_t is not None:
+                    dphi = wrap(ph_t - PHI[c])
+                    for nodes, anch in sides:                        # not past the middle to the next anchor ahead
+                        if c in nodes:
+                            ahead = [wrap(PHI[nodes[a]] - PHI[c]) * np.sign(dphi) for a in anch if nodes[a] != c]
+                            ahead = [x for x in ahead if x > 0]
+                            if ahead:
+                                dphi = np.sign(dphi) * min(abs(dphi), 0.9 * min(ahead))
+                    move[c] = mu * dphi
+            ph = _respace(PHI, sides, move, npat) if move else None
+            ph = PHI if ph is None else ph
+            return {ij: (int(np.floor(v)) % npat, v - np.floor(v)) for ij, v in ph.items()}
+
+        def level(faces, r, w=0.0, mu=1.0):
             L = np.zeros((ni, nj, 3))
             curves = [at_r(F, r) for F in faces]
-            for (i, j), (pi, t) in loc.items():
+            locl = locations(curves, mu)
+            for (i, j), (pi, t) in locl.items():
                 L[i, j] = at_fraction(curves[pi], np.array([t]))[:, 0]
-            return winslow_on_cylinder(tfi(reorient(L, curves, w)))
+            return winslow_on_cylinder(tfi(reorient(L, curves, w, locl)))
         n_lv = sum(len(lv) for lv in levels)
         ids = np.zeros((ni, nj, n_lv + 1), int)
         ids[:, :, 0] = S0
@@ -224,7 +370,7 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
                 lv_i += 1
                 # cross lines turn from the hub grid's direction (root) to the mid-line normal over the first stage
                 w = 1.0 if (sk > 0 or np.isnan(r)) else float(np.clip((r - R) / (r_first_end - R), 0, 1))
-                L = level(faces, r, w if normal_cross else 0.0)
+                L = level(faces, r, w if normal_cross else 0.0, min(1.0, 2.0 * w))
                 for i in range(ni):
                     for j in range(nj):
                         pts.append(L[i, j])

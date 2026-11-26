@@ -58,16 +58,21 @@ class BandLayout:
         "nmin": ParamSpec(2, "minimum cells per block edge", lower=1),
         "guard": ParamSpec(0.1, "min scaled Jacobian a chord collapse must keep", lower=0, upper=1),
         "core_pairing": ParamSpec(True, "equal counts on the columns a core joins (for revolve_fill without bore)"),
+        "shear_search": ParamSpec(True, "when the layout on the best shear fails or has min sJ < target, try other "
+                                  "shears and keep the best result"),
+        "sj_target": ParamSpec(0.05, "min scaled Jacobian that ends the shear search", lower=0, upper=1),
         "embedded": ParamSpec(True, "loops are embedded (both sides are surface) rather than holes"),
     }
 
     def run(self, inputs, params, ctx=None):
         src = next(v for v in inputs.values() if isinstance(v, dict) and "loops" in v)
         return band_layout(src, h=params["h"], nmin=params["nmin"], guard=params["guard"],
-                           core_pairing=params["core_pairing"], embedded=params["embedded"])
+                           core_pairing=params["core_pairing"], embedded=params["embedded"],
+                           shear_search=params["shear_search"], sj_target=params["sj_target"])
 
 
-def band_layout(src, h=0.04, nmin=2, guard=0.1, core_pairing=True, embedded=True, log=None):
+def _band_layout(src, h=0.04, nmin=2, guard=0.1, core_pairing=True, embedded=True, log=None, shear_search=False,
+                sj_target=0.05, shear=None):
     R, Z0, Z1 = float(src["r"]), float(src["z0"]), float(src["z1"])
     NB = int(src.get("symmetry", 1))
     P = 2 * np.pi * R
@@ -76,7 +81,7 @@ def band_layout(src, h=0.04, nmin=2, guard=0.1, core_pairing=True, embedded=True
     bot = Loop(np.c_[np.linspace(0, P, nbd, endpoint=False), np.full(nbd, Z0)], shift=P)
     top = Loop(np.c_[np.linspace(P, 0, nbd, endpoint=False), np.full(nbd, Z1)], shift=-P)
     dom0 = Domain2D([bot, top, *loops], period=P)
-    SH = best_shear(dom0)
+    SH = best_shear(dom0) if shear is None else shear
     chosen = {}
     counts = core_counts(chosen) if core_pairing else None
     first = 2
@@ -117,3 +122,33 @@ def band_layout(src, h=0.04, nmin=2, guard=0.1, core_pairing=True, embedded=True
     return dict(kind="band", r=R, z0=Z0, z1=Z1, period=P, symmetry=NB, dom0=dom0, shear=SH, lay=lay, mesh=m,
                 columns=C, rows=len(lay.Y) - 1, G2=G2, points=S3, core=dict(chosen) if core_pairing else None,
                 loops=src["loops"], min_sj=float(m.min_sj))
+
+
+def band_layout(src, h=0.04, nmin=2, guard=0.1, core_pairing=True, embedded=True, log=None, shear_search=False,
+                sj_target=0.05):
+    """_band_layout on the best shear; with ``shear_search`` and a failure or min sJ < sj_target also on other shears
+    (nearest to the best one first), the first result >= sj_target or else the best one."""
+    kw = dict(h=h, nmin=nmin, guard=guard, core_pairing=core_pairing, embedded=embedded, log=log)
+    best, err = None, None
+    try:
+        best = _band_layout(src, **kw)
+    except BandError as exc:
+        err = exc
+    if shear_search and (best is None or best["min_sj"] < sj_target):
+        s0 = best["shear"] if best else None
+        cand = [round(s, 2) for s in np.arange(-1.0, 2.01, 0.1)]
+        if s0 is not None:
+            cand.sort(key=lambda s: abs(s - s0))
+        for s in cand:
+            try:
+                r = _band_layout(src, shear=s, **kw)
+            except (BandError, LayoutError) as exc:
+                err = err or exc
+                continue
+            if best is None or r["min_sj"] > best["min_sj"]:
+                best = r
+            if best["min_sj"] >= sj_target:
+                break
+    if best is None:
+        raise err
+    return best

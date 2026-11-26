@@ -67,3 +67,57 @@ def test_dataset_export_is_a_closed_outward_boundary(tmp_path):
     assert z["edge_ctrl"].shape == (z["edge_curves"].shape[0], 2, 3)
     assert z["edge_bezier_mode"].shape == (z["edge_curves"].shape[0],)
     assert set(np.unique(z["edge_bezier_mode"])) <= {0, 1, 2}
+
+
+def test_single_blade_in_full_hub_description():
+    z = dict(synthetic_rotor())
+    z["n_loops"] = 1                                     # a hub with ONE blade of nb = 4
+    rot = rotor_description(z)
+    assert len(rot["loops"]) == 1 and rot["symmetry"] == 1
+
+
+def test_check_chain_accepts_synthetic_rotor_and_rejects_wrong_orientation():
+    from hexdp.blocks.dtoo_rotor import check_chain
+    z = synthetic_rotor()
+    f, b = list(z["fillet"]), list(z["blade"])
+    check_chain([f, b], z["r_hub"])
+    with pytest.raises(ValueError):
+        check_chain([f, [p[::-1] for p in b]], z["r_hub"])            # a patch traversed backwards
+    with pytest.raises(ValueError):
+        check_chain([f, b], z["r_hub"] + 0.01)                        # fillet root off the hub
+
+
+def test_machine_adapter_is_loadable():
+    from hexdp.blocks.dtoo_rotor import load_machine
+    spec = load_machine("canada_ru")
+    assert len(spec["stages"]) == 2 and len(spec["stages"][0]) == len(spec["stages"][1])
+
+
+def test_shear_search_never_worse_than_plain():
+    rot = rotor_description(synthetic_rotor())
+    a = band_layout(rot, h=0.08)
+    b = band_layout(rot, h=0.08, shear_search=True, sj_target=2.0)       # unreachable target: searches all shears
+    assert b["min_sj"] >= a["min_sj"] - 1e-12
+
+
+def test_narrow_patches_none_for_round_profile_and_found_for_strip():
+    from hexdp.blocks.sweep import narrow_patches
+    z = synthetic_rotor()
+    assert narrow_patches(list(z["fillet"])) == []
+    f = [np.array(p) for p in z["fillet"]]
+    # patch 5 becomes a wide closure at the root that is only a thin strip at the outer edge
+    top = f[5][:, -1]
+    f[5][:, -1] = top[0] + 0.01 * (top - top[0])
+    found = narrow_patches(f)
+    assert [k for k, _ in found] == [5] and found[0][1] > 0
+
+
+def test_respace_moves_anchors_and_keeps_order():
+    from hexdp.blocks.sweep import _respace
+    nodes = [(0, j) for j in range(7)]
+    PHI = {n: 0.1 * j for j, (_, _) in enumerate(nodes) for n in [nodes[j]]}
+    out = _respace(PHI, [(nodes, [0, 3, 6])], {nodes[3]: 0.1}, 3)
+    assert out[nodes[3]] == pytest.approx(0.4) and out[nodes[6]] == pytest.approx(0.6)
+    assert all(out[nodes[j]] < out[nodes[j + 1]] for j in range(6))
+    assert _respace(PHI, [(nodes, [0, 3, 6])], {nodes[3]: 0.5}, 3) is None      # passes the end anchor: order lost
+

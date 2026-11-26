@@ -1,0 +1,13 @@
+# hexdp workflow: periodic blade passage (fluid, boundary layer at blade, hub and shroud) of a turbomachine row,
+# structured C-grid blade-to-blade layers stacked hub -> shroud: 5 blocks for every sample of a family.
+# Input = the dtoo_passage stage output (passage.brep + roles.json).
+#   hexdp run turbo_passage.yaml --set dir=/work/scratch/night_2026-11-24/samples/radmer/default/gv
+parameters: {dir: /work/scratch/night_2026-11-24/samples/radmer/default/gv}
+name: turbo_passage
+geometry: ${dir}/passage.brep
+strategy:
+  - name: turbo_passage
+    params: {roles: "${dir}/roles.json", topology: c5}
+exporters: [vtk]
+resources: {cores: 1, timeout_s: 1800}
+accept: {valid: true, blocks: 5, min_sj: 0.05}

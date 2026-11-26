@@ -155,6 +155,12 @@ def main():
     ap.add_argument("--min-spacing", type=float, default=0.3,
                     help="ring wall: smallest chord spacing as fraction of the row mean")
     ap.add_argument("--dump-block", type=int, nargs="*", default=None, help="diagnostic: save block arrays")
+    ap.add_argument("--cutout", choices=("exact", "morph"), default="exact",
+                    help="exact: the core is built against the exact cutout (its (s, t) grid) from the start; "
+                         "morph: built against the coarse B4 cutout and morphed onto the exact one (old)")
+    ap.add_argument("--ring-build", choices=("ogrid", "foot"), default="ogrid",
+                    help="ogrid: ring blocks along the dtOO O-grid lines from their cutout face (needs B3 "
+                         "pairing ogrid); foot: wall face by foot points + u blend, TFI (old)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     run = Path(a.run)
@@ -202,17 +208,35 @@ def main():
             for ids_ in (gc[:, 0], gc[:, -1], gc[0, :], gc[-1, :]):
                 cut_edges.add(tuple(sorted(int(x) for x in ids_)))
 
-    def param_coons(surf, E4):
+    last_uv = {}
+    cut_uv = {}
+
+    def param_coons(surf, E4, vfix=(None, None, None, None)):
         """Coons patch of 4 boundary point rows in the (u, v) of a structured surface,
-        mapped by it: exact on the surface, u unwrapped (periodic)."""
+        mapped by it: exact on the surface, u unwrapped (periodic). vfix: per edge a v the
+        edge lies on exactly (hub / shroud row), else None (foot points of facetted
+        nodes are off by a fraction of the first BL row there)."""
         uvs = [np.array([surf.foot(x)[1] for x in E]) for E in E4]
+        for uv, vf in zip(uvs, vfix):
+            if vf is not None:
+                uv[:, 1] = vf
         per = surf.period
-        u0 = uvs[0][0, 0]
-        for uv in uvs:
-            uv[:, 0] = u0 + np.mod(uv[:, 0] - u0 + per / 2, per) - per / 2
-            uv[:, 0] = uv[0, 0] + np.unwrap((uv[:, 0] - uv[0, 0]) * 2 * np.pi / per) * per / (2 * np.pi)
+        near = lambda u, ref: ref + np.mod(u - ref + per / 2, per) - per / 2
+        unw = lambda u: u[0] + np.unwrap((u - u[0]) * 2 * np.pi / per) * per / (2 * np.pi)
+        # unwrap every edge along itself, then chain the edges at the shared corners (a face may
+        # cover more than half the period, e.g. a cutout side round the LE: aligning all points
+        # to one reference within +-per/2 would fold it)
+        B_, T_, L_, R_ = uvs
+        B_[:, 0] = unw(B_[:, 0])
+        L_[0, 0] = near(L_[0, 0], B_[0, 0])
+        L_[:, 0] = unw(L_[:, 0])
+        R_[0, 0] = near(R_[0, 0], B_[-1, 0])
+        R_[:, 0] = unw(R_[:, 0])
+        T_[0, 0] = near(T_[0, 0], L_[-1, 0])
+        T_[:, 0] = unw(T_[:, 0])
         z = lambda uv: np.c_[uv, np.zeros(len(uv))]
         UV = coons(*(z(uv) for uv in uvs))[..., :2]
+        last_uv["UV"] = UV
         return surf.at(UV[..., 0], np.clip(UV[..., 1], surf.V[0], surf.V[-1]))
 
     def cut_poly(ids0, per_seg=200):
@@ -220,13 +244,18 @@ def main():
         the cutout's (s, t) over the coarse index, mapped by S(s, t)."""
         from scipy.interpolate import PchipInterpolator
         st = np.array([cs.foot(P[v])[1] for v in ids0])
+        for q, v in enumerate(ids0):                       # hub / shroud rows: t exactly 0 / 1
+            if "hub" in vs.get(int(v), ()):
+                st[q, 1] = cs.V[0]
+            elif "shroud" in vs.get(int(v), ()):
+                st[q, 1] = cs.V[-1]
         st[:, 0] = st[0, 0] + np.unwrap((st[:, 0] - st[0, 0]) * 2 * np.pi / cs.period) * cs.period / (2 * np.pi)
         k = np.arange(len(ids0), dtype=float)
         tau = np.linspace(0, k[-1], per_seg * (len(ids0) - 1) + 1)
-        if len(ids0) > 2:
-            s_, t_ = PchipInterpolator(k, st[:, 0])(tau), PchipInterpolator(k, st[:, 1])(tau)
-        else:
-            s_, t_ = np.interp(tau, k, st[:, 0]), np.interp(tau, k, st[:, 1])
+        from hexdp.strategies.blade_ring.ogrid import st_curve as _stc
+        wall = lambda v: bool({"hub", "shroud"} & set(vs.get(int(v), ())))
+        S_ = _stc(st, tau, (wall(ids0[0]), wall(ids0[-1])))
+        s_, t_ = S_[:, 0], S_[:, 1]
         X = cs.at(s_, np.clip(t_, cs.V[0], cs.V[-1]))
         X[::per_seg] = P[list(ids0)]
         return X
@@ -245,14 +274,15 @@ def main():
     # the core is built against the B4 cutout ("old": the coarse cutout, valid by
     # B2 / B3) and then morphed onto the exact cutout ("true"), which the ring uses
     mode = {"cut": "old"}
+    exact = a.cutout == "exact"
 
     def edge(ids, n):
         """Fine points of the edge with coarse ids `ids` (that orientation), n cells."""
         key0 = tuple(sorted(int(x) for x in ids))
-        key = (key0, mode["cut"]) if key0 in cut_edges else key0
+        key = (key0, mode["cut"]) if (key0 in cut_edges and not exact) else key0
         if key not in edges:
             ids0, poly, kind = b4[key0]
-            if key0 in cut_edges and mode["cut"] == "true":
+            if key0 in cut_edges and (mode["cut"] == "true" or exact):
                 poly, kind = cut_poly(ids0), "surface:cutout"
             ends = [vs.get(ids0[0], set()), vs.get(ids0[-1], set())]
             common = set.intersection(*[vs.get(int(v), set()) for v in ids0])
@@ -290,7 +320,8 @@ def main():
         key0 = frozenset(int(x) for x in g.ravel())
         touch = key0 in cut_faces or any(tuple(sorted(int(x) for x in e_)) in cut_edges
                                          for e_ in (g[:, 0], g[:, -1], g[0, :], g[-1, :]))
-        return (key0, mode["cut"]) if touch else key0
+        # exact cutout: one entity for core and ring (computed once, handed out by match())
+        return (key0, mode["cut"]) if (touch and not exact) else key0
 
     def face(g, n0, n1):
         """Fine (n0+1, n1+1, 3) points of the face with coarse id grid g."""
@@ -306,11 +337,17 @@ def main():
             F = cart(coons(rel(Bt), rel(Tp), rel(Lf), rel(Rt)), th0)
             common = set.intersection(*[vs.get(int(v), set()) for v in g.ravel()])
             # the cutout is a surface for the core (its outer face towards the ring)
-            if key0 in cut_faces and mode["cut"] == "old":
+            if key0 in cut_faces and mode["cut"] == "old" and not exact:
                 faces[key] = (g.copy(), F, "cutout")
                 return match(g, g)(F)
             if key0 in cut_faces:
-                Fc = param_coons(cs, (Bt, Tp, Lf, Rt))
+                def _tfix(ids_):
+                    for w, tv in (("hub", cs.V[0]), ("shroud", cs.V[-1])):
+                        if all(w in vs.get(int(v), ()) for v in ids_):
+                            return tv
+                    return None
+                Fc = param_coons(cs, (Bt, Tp, Lf, Rt), tuple(_tfix(e_) for e_ in (g[:, 0], g[:, -1], g[0, :], g[-1, :])))
+                cut_uv[key0] = (g.copy(), last_uv["UV"].copy())     # exact (s, t) of the face nodes
                 frep["cutout"] = max(frep.get("cutout", 0.0), float(np.linalg.norm(Fc - F, axis=-1).max()))
                 Fc[0], Fc[-1], Fc[:, 0], Fc[:, -1] = F[0], F[-1], F[:, 0], F[:, -1]
                 faces[key] = (g.copy(), Fc, "cutout")
@@ -465,11 +502,76 @@ def main():
                         "weight_per_part": {f"{k0}-{k1}": float(w) for (k0, k1), w in wpart.items()},
                         "parts_with_own_weight": own, "parts_without_valid_blend": bad}
 
+    # ---------------------------------------------------------------- ring along the O-grid (B6)
+    OM = None
+    if a.ring and a.ring_build == "ogrid" and b3.get("pairing") == "ogrid":
+        from hexdp.strategies.blade_ring.ogrid import OgridMap
+        OM = OgridMap(run, G=G, bs=bs, cs=cs)
+
+    def build_ring_ogrid(r, n):
+        """Ring block r as the dtOO O-grid region behind its (finished, exact) cutout face:
+        every fine cutout node gets its O-grid line, sampled with the BL distribution
+        (absolute first cell --first at the blade). Shared ring side faces come from the
+        same cutout edge nodes -> the same lines -> conformal; wall on S(u, v) exactly,
+        hub / shroud lines on their surfaces. No TFI, no foot points, no blend."""
+        from hexdp.strategies.blade_ring.core_tfi import graded as _graded
+        dims, vert = lat[r]
+        axl, gw, gc = ring_sides(r)
+        o = [x for x in range(3) if x != axl]
+        C = face(gc, n[o[0]], n[o[1]])                                  # (n_o0+1, n_o1+1, 3)
+        # (s, t) by foot point of the (shared, bit-identical) face nodes: the same node gives the
+        # same line in both ring blocks of a shared span edge -> conformal ring side faces
+        st = OM.st(C.reshape(-1, 3))
+        # rows on hub / shroud keep t = 0 / 1 exactly (the line then lies on that surface)
+        for side_ax, side in ((0, 0), (0, -1), (1, 0), (1, -1)):
+            ids_ = gc[side, :] if side_ax == 0 else gc[:, side]
+            for w, tv in (("hub", OM.cs.V[0]), ("shroud", OM.cs.V[-1])):
+                if all(w in vs.get(int(v), ()) for v in ids_):
+                    m_ = np.zeros(C.shape[:2], bool)
+                    if side_ax == 0:
+                        m_[side, :] = True
+                    else:
+                        m_[:, side] = True
+                    st[m_.ravel(), 1] = tv
+        Ll = OM.length(st[:, 0], st[:, 1])
+        nw = n[axl]
+        Fr = np.array([_graded(nw, 0.0, a.first / max(Lq, a.first * 2), a.growth) for Lq in Ll])  # 0 cut -> 1 wall
+        X3 = OM.points(st[:, 0], st[:, 1], Fr).reshape(C.shape[0], C.shape[1], nw + 1, 3)
+        X3[:, :, 0] = C                                                 # bit-identical cutout face
+        wall_first = gw is tfi.face_grid(vert, axl, 0) or np.array_equal(gw, tfi.face_grid(vert, axl, 0))
+        if wall_first:
+            X3 = X3[:, :, ::-1]
+        X = np.moveaxis(X3, 2, axl)                                     # lattice index order
+        sides_ = []
+        for ax in range(3):
+            oo = [x for x in range(3) if x != ax]
+            for side in (0, 1):
+                g = tfi.face_grid(vert, ax, side)
+                sl = [slice(None)] * 3
+                sl[ax] = 0 if side == 0 else -1
+                common = set.intersection(*[vs.get(int(v), set()) for v in g.ravel()])
+                if ax == axl:
+                    name = "blade" if np.array_equal(g, gw) else "cutout"
+                else:
+                    nm = sorted(common & {"hub", "shroud"})
+                    name = nm[0] if nm else None
+                key = face_key(g)
+                if key not in faces:
+                    faces[key] = (g.copy(), X[tuple(sl)].copy(), name)
+                if name == "blade":
+                    blade_pts.append(X[tuple(sl)].reshape(-1, 3))
+                sides_.append((tuple(sl), g, name, (n[oo[0]], n[oo[1]])))
+        rrep[int(r)] = {"build": "ogrid", "wall_cells": int(nw), "line_length_min": float(Ll.min()),
+                        "line_length_max": float(Ll.max())}
+        return X, (sides_, None)
+
     # ---------------------------------------------------------------- volumes
     def build_block(r):
         """TFI of block r from its 6 finished faces; also (axis, side, grid) per side."""
         dims, vert = lat[r]
         n = [cc[cof[(r, ax)]]["cells"] for ax in range(3)]
+        if r >= ncore and OM is not None:
+            return build_ring_ogrid(r, n)
         if r >= ncore:
             ring_wall(r, n)
         X = np.full((n[0] + 1, n[1] + 1, n[2] + 1, 3), np.nan)
@@ -600,8 +702,12 @@ def main():
     for r in sorted(lat):
         if r < ncore:
             core[r], sides[r] = build_block(r)
-    core, mrep = morph_core(core, sides)
-    core = {r: retfi(core[r], sides[r][1]) for r in core}
+    if exact:
+        # the core was built against the exact cutout: nothing to morph
+        mrep = {"skipped": "cutout exact from the start (--cutout exact)", "displacement_max": 0.0}
+    else:
+        core, mrep = morph_core(core, sides)
+        core = {r: retfi(core[r], sides[r][1]) for r in core}
     cq = [qual.summary(core[r].reshape(-1, 3), tfi.block_cells(np.arange(core[r][..., 0].size).reshape(core[r].shape[:3])))
           for r in sorted(core)]
     mrep["inverted_after_retfi"] = int(sum(c["inverted"] for c in cq))

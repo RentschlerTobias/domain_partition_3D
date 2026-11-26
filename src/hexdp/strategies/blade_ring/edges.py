@@ -101,6 +101,10 @@ def main():
     ap.add_argument("run")
     ap.add_argument("--blocks", default=None)
     ap.add_argument("--sub", type=int, default=8)
+    ap.add_argument("--no-ogrid", action="store_true", help="old Catmull-Rom curves for the cutout / ring edges")
+    ap.add_argument("--clearance", type=float, default=0.6,
+                    help="core edges off the cutout keep this distance to the exact cutout, as a fraction "
+                         "of the local O-grid thickness (bent away on their surface; 0 = off)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     run = Path(a.run)
@@ -116,10 +120,105 @@ def main():
     u_te, u_le = bs.edges_le_te()
     per = bs.period
     E = block_edges(lat)
-    vsurf = json.loads((run / "blade" / "b3_ring.json").read_text())["vertex_surfaces"]
+    b3j = json.loads((run / "blade" / "b3_ring.json").read_text())
+    vsurf = b3j["vertex_surfaces"]
     on = {}
     for v in np.unique(np.concatenate(list(E.values()))):
         on[int(v)] = set(vsurf.get(str(int(v)), []))
+    # geometry-derived curves for the edges on and around the cutout (B3 O-grid pairing):
+    # cutout edges in the exact cutout's (s, t), ring edges along the dtOO O-grid lines
+    partner = {int(k): v for k, v in b3j.get("ring_partner", {}).items()}
+    cutn = {int(k) for k, v in json.loads((run / "blade" / "b2_snap.json").read_text())["vertex_surfaces"].items()
+            if "cutout" in v}
+    M = None
+    if partner and not a.no_ogrid:
+        from hexdp.strategies.blade_ring.ogrid import OgridMap
+        M = OgridMap(run, G=G, bs=bs)
+
+    def st_of(cut_ids):
+        st = M.st(P[list(cut_ids)])
+        for q, v in enumerate(cut_ids):
+            if "hub" in on.get(int(v), ()) or "hub" in on_cut.get(int(v), ()):
+                st[q, 1] = M.cs.V[0]
+            if "shroud" in on.get(int(v), ()) or "shroud" in on_cut.get(int(v), ()):
+                st[q, 1] = M.cs.V[-1]
+        per = M.cs.period
+        st[:, 0] = st[0, 0] + np.unwrap((st[:, 0] - st[0, 0]) * 2 * np.pi / per) * per / (2 * np.pi)
+        return st
+
+    def st_curve(cut_ids):
+        """dense (s, t) through the cutout nodes: monotone cubic over the lattice index"""
+        from scipy.interpolate import PchipInterpolator
+        from hexdp.strategies.blade_ring.ogrid import st_curve as _stc
+        st = st_of(cut_ids)
+        tau = np.linspace(0, len(st) - 1, a.sub * (len(st) - 1) + 1)
+        wall = lambda v: bool({"hub", "shroud"} & (on.get(int(v), set()) | on_cut.get(int(v), set())))
+        return _stc(st, tau, (wall(cut_ids[0]), wall(cut_ids[-1])))
+
+    on_cut = {int(k): set(v) for k, v in json.loads((run / "blade" / "b2_snap.json").read_text())["vertex_surfaces"].items()}
+
+    def clear_edge(ids, Y, kind):
+        """Bend a core edge (not on the cutout, not a feature curve) away from the exact cutout
+        where it comes closer than --clearance * local O-grid thickness: smooth bump along the
+        outward cutout normal, back onto the edge's surface; block corners stay. Returns
+        (Y, max push) -- block-level: only the edge curve changes, faces / volume follow by TFI."""
+        if M is None or a.clearance <= 0 or kind.startswith("curve:") or "blade" in kind:
+            return Y, 0.0
+        sname = kind.split(":")[1] if kind.startswith("surface:") else None
+        Y = Y.copy()
+        s_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Y, axis=0), axis=1))]
+        Ltot = s_[-1]
+        free = np.ones(len(Y), bool)
+        free[0] = free[-1] = False
+        cut_end = [int(ids[0]) in cutn, int(ids[-1]) in cutn]
+        push = 0.0
+        for _ in range(6):
+            d, N, Lg = M.cutout_distance(Y)
+            c = a.clearance * Lg
+            # an edge that starts on the cutout leaves it: no demand within c of that end
+            w = np.ones(len(Y))
+            if cut_end[0]:
+                w[s_ < 2 * c.max()] = 0
+            if cut_end[1]:
+                w[s_ > Ltot - 2 * c.max()] = 0
+            e = np.maximum(0.0, c - d) * w
+            if e.max() < 1e-3 * c.mean():
+                break
+            # spread the demand along the edge (Gaussian, width ~ the clearance) and taper to the corners
+            sig = max(2.0 * float(c.mean()), 1e-9)
+            K = np.exp(-0.5 * ((s_[:, None] - s_[None, :]) / sig) ** 2)
+            emax = (K * e[None, :]).max(1)
+            taper = np.clip(np.minimum(s_, Ltot - s_) / sig, 0, 1)
+            Dsp = (K @ (e[:, None] * N)) / np.maximum(K @ e, 1e-30)[:, None]
+            nD = np.linalg.norm(Dsp, axis=1, keepdims=True)
+            Dsp = Dsp / np.maximum(nD, 1e-30) * (1.1 * emax * taper)[:, None]
+            Y[free] += Dsp[free]
+            if sname is not None:
+                Y[free] = G.project(sname, Y[free])
+            push = max(push, float(np.linalg.norm(Dsp, axis=1).max()))
+        return Y, push
+
+    def geometric(ids):
+        """(Y, how) for cutout / ring edges from the cutout + O-grid, else None."""
+        if M is None:
+            return None
+        ids = [int(v) for v in ids]
+        if all(v in cutn for v in ids):
+            st = st_curve(ids)
+            return M.points(st[:, 0], st[:, 1], [0.0])[:, 0], "cutout"
+        pf = [(v, 0.0) if v in cutn else tuple(partner[v]) if v in partner else None for v in ids]
+        if any(x is None for x in pf):
+            return None
+        c = [x[0] for x in pf]
+        f = [x[1] for x in pf]
+        if len(set(c)) == 1:                             # along one O-grid line
+            st = st_of(c[:1])
+            fr = np.concatenate([np.linspace(f[q], f[q + 1], a.sub + 1)[:-1] for q in range(len(f) - 1)] + [[f[-1]]])
+            return M.points(st[:, 0], st[:, 1], fr)[0], "ogrid_line"
+        if len(set(f)) == 1:                             # image of a cutout edge at one layer
+            st = st_curve(c)
+            return M.points(st[:, 0], st[:, 1], [f[0]])[:, 0], "ogrid_layer"
+        return None
 
     polys, kinds, recs = [], [], []
     for k, ids in E.items():
@@ -171,7 +270,16 @@ def main():
             n = next(iter(common))
             kind = "surface:" + n
             Y = G.project(n, Y)
+        geo = geometric(ids)
+        if geo is not None:
+            Y = geo[0].copy()
+            if kind.startswith("surface:") and kind.split(":")[1] in ("hub", "shroud") and geo[1] == "cutout":
+                Y = G.project(kind.split(":")[1], Y)
+            te_le_pts, u_mono = [], True
         Y[::a.sub] = X                                         # lattice nodes untouched
+        cpush = 0.0
+        if geo is None and not any(int(v) in partner for v in ids):
+            Y, cpush = clear_edge(ids, Y, kind)
         # residual of the samples on their constraint
         res, fac = 0.0, 0.0
         if kind.startswith("surface:") or kind.startswith("curve:"):
@@ -212,7 +320,8 @@ def main():
         kinds.append(kind)
         recs.append({"nodes": [int(ids[0]), int(ids[-1])], "n": int(len(ids)), "kind": kind,
                      "residual": res, "node_offset_to_msh_facets": fac if kind != "interior" else 0.0,
-                     "chord_dev_rel": dev, "fold": fold})
+                     "chord_dev_rel": dev, "fold": fold, "geometric": geo[1] if geo is not None else None,
+                     "clearance_push": cpush})
     kinds_count = {}
     for k in kinds:
         kinds_count[k] = kinds_count.get(k, 0) + 1
@@ -220,6 +329,8 @@ def main():
     for r in recs:
         res_max[r["kind"]] = max(res_max.get(r["kind"], 0.0), r["residual"])
     rep = {"blocks": str(blocks), "edges": len(recs), "sub": a.sub, "kinds": kinds_count,
+           "clearance_pushed_edges": sum(r["clearance_push"] > 0 for r in recs),
+           "clearance_push_max": max(r["clearance_push"] for r in recs),
            "residual_max_per_kind": res_max,
            "chord_dev_rel_max": max(r["chord_dev_rel"] for r in recs),
            "folded_edges": sum(r["fold"] for r in recs),

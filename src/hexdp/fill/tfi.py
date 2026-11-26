@@ -166,9 +166,14 @@ def _fix_handedness(P, vert):
     here need not share -- and the whole block then comes out with negative
     volume. Reversing one index flips the handedness for all of it at once.
     Detected on the mesh's own vertices (divergence theorem, correct face
-    winding), so it cannot be argued with."""
+    winding), so it cannot be argued with. Decided on the total signed volume
+    of all cells, not on the seed cell alone: a block whose coarse lattice has a
+    few inverted cells (e.g. a ring block whose layer nodes were put on the
+    O-grid lines) would otherwise come out mirrored when the seed is one of them
+    (tistos_s1_0263 ring block 15: 22 of 24 cells negative, every fine cell
+    inverted)."""
     C = block_cells(vert)
-    if _hex_signed_volume(P[C[0]]) < 0:
+    if sum(_hex_signed_volume(P[c]) for c in C) < 0:
         vert = vert[::-1].copy()
     return vert
 

@@ -226,6 +226,8 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
     sjc = cell_sj(model, Y)
     inv0 = int((sjc <= 0).sum())
     ch_lim = float(model.chord0.max()) * 1.1 + 1e-12 * model.scale
+    with torch.no_grad():                              # a start beyond the bound (e.g. after the global untangling)
+        ch_cur = float(model.chord_error(model.fill(), exact=True).max())   # must not get worse
 
     def get_x():
         return torch.cat([x.detach().reshape(-1) for x in params])
@@ -467,7 +469,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             inv, gnew = int((sjn <= 0).sum()), float(sjn.min())
             cnt["fallback"] = 1
         ch = float(model.chord_error(Y, exact=True).max())
-        ch_ok = ch <= max(ch_lim, 1e-9 * model.scale)
+        ch_ok = ch <= max(ch_lim, ch_cur, 1e-9 * model.scale)
         def round_ok(inv, gnew, ch_ok):
             if untangle:                               # fewer inverted cells, else the same and a higher minimum
                 return ch_ok and (-inv, gnew) > (-inv_cur, gmin + 1e-12)
@@ -488,7 +490,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
                 sjb = cell_sj(model, Yb)
                 inv_b, g_b = int((sjb <= 0).sum()), float(sjb.min())
                 ch_b = float(model.chord_error(Yb, exact=True).max())
-                if round_ok(inv_b, g_b, ch_b <= max(ch_lim, 1e-9 * model.scale)) and g_b > gmin + 1e-12:
+                if round_ok(inv_b, g_b, ch_b <= max(ch_lim, ch_cur, 1e-9 * model.scale)) and g_b > gmin + 1e-12:
                     ok, sjn, inv, gnew, ch = True, sjb, inv_b, g_b, ch_b
                     cnt["backoff"] = f_
                     break
@@ -504,6 +506,7 @@ def run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace,
             touched |= amask
             sjc = sjn
             inv_cur = inv
+            ch_cur = min(ch_cur, max(ch, ch_lim))
             freed_all |= set(idx.tolist())
             if (-inv, gnew) > best[0]:
                 best = ((-inv, gnew), model.state())

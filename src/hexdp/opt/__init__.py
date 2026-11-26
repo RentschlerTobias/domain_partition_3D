@@ -6,4 +6,5 @@ objective (Knupp 2024; target-matrix optimisation paradigm). The topology is fix
     tmop        corner Jacobians, target matrices W, the weighted Jacobian functions mu(T), T = A W^-1
     dof         the degrees of freedom of a block structure with fine grids and its TFI fill
     block_opt   the optimiser and the op plugin ``block_opt``
+    post        node-level TMOP smoothing of the fine mesh (comparison track B, not used by default)
 """

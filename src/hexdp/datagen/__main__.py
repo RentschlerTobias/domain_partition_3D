@@ -123,7 +123,8 @@ def cmd_batch(a) -> int:
                 rj.write_text(json.dumps(r, indent=1, default=float))
             rows[sid] = r
             _status(ds, rows, running, a.pool, t0, note)
-        if enough and not running:
+        n_ok = sum(r["status"] == "ok" for r in rows.values())
+        if a.n_valid and n_ok >= a.n_valid and not running:
             break
         if stop and not running:
             break

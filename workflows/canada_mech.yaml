@@ -12,12 +12,12 @@ geometry: ${params}
 strategy:
   - name: composite
     params:
-      untangle: "0"
+      untangle: 0
       steps:
-        - {id: rotor, use: dtoo_rotor, params: {machine: canada_ru, fillet: "true", blades: "4"}}
-        - {id: hub_surface, use: band_layout, from: [rotor], params: {h: "0.04"}}
-        - {id: hub, use: revolve_fill, from: [hub_surface], params: {r_bore: "0.0"}}
-        - {id: blades, use: section_sweep, from: [hub_surface, rotor], params: {h: "0.04"}}
+        - {id: rotor, use: dtoo_rotor, params: {machine: canada_ru, fillet: true, blades: 4}}
+        - {id: hub_surface, use: band_layout, from: [rotor], params: {h: 0.04}}
+        - {id: hub, use: revolve_fill, from: [hub_surface], params: {r_bore: 0.0}}
+        - {id: blades, use: section_sweep, from: [hub_surface, rotor], params: {h: 0.04}}
 exporters: [vtk]
 resources: {cores: 1, timeout_s: 1800}
 accept: {valid: true, blocks: 116}

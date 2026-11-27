@@ -1,0 +1,24 @@
+# hexdp workflow: axmach axial_kinetic guide vane passage (periodic, one blade, boundary layers at blade,
+# hub and shroud) -> 5-block c5 C-grid (turbo_passage) -> block_opt only if the validity gate fails -> OpenFOAM checkMesh.
+# The sample.npz exporter (axmach_npz) lives in the W2 driver folder (PYTHONPATH), it needs the frozen keep-BL
+# export_sample code.
+# Input = an axmach passage (passage.step + roles.json, written by axmach export.write_passage / the W2 driver geom.py).
+# The c5 layouts are tried in order until one passes the gate (same topology, vertex / wake cut placement differ).
+#   hexdp run axmach_axial_kinetic_gv.yaml --set dir=<folder with passage.step and roles.json>
+parameters: {dir: null, threads: "4"}
+name: axmach_axial_kinetic_gv
+geometry: ${dir}/passage.step
+strategy:
+  - name: hexdp.strategies.turbo.plugin:TurboPassageStrategy
+    params: {roles: "${dir}/roles.json", topology: c5, layouts: "main,camber,periodic"}
+ops:
+  - name: hexdp.ops.gate:GateBlockOptOp
+    params: {min_sj: 0.05, time_limit: 900, threads: "${threads}"}
+exporters:
+  - name: hexdp.export.plugins:VtkExporter
+  - name: hexdp.strategies.turbo.plugin:TurboFoamExporter
+  - name: axmach_npz:SampleNpzExporter
+    params: {params_json: "${dir}/params.json", topology: c5, strategy: turbo_passage}
+workspace: ${dir}/hexdp
+resources: {cores: 4, timeout_s: 3600}
+accept: {valid: true, blocks: 5, min_sj: 0.05}

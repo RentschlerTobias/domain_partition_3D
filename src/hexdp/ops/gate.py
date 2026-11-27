@@ -1,0 +1,76 @@
+"""Op plugin ``gate_block_opt``: the recovery chain of a workflow. If the block structure fails the validity gate
+(inverted cells, or min scaled Jacobian below ``min_sj``), run ``block_opt`` on it; otherwise pass it through.
+
+block_opt keeps the topology and the cell counts. Its own Hausdorff / chord guard decides whether its result is
+accepted; a rejected result means the input is kept (and the gate stays failed). The decision and the block_opt
+report go to the workspace (``gate_block_opt.json``).
+"""
+
+from __future__ import annotations
+
+import json
+
+
+from hexdp.contracts import ParamSpec, Score
+
+# the night-run recovery settings (lg-u5-t900): local_then_global, tangled start global, active-set untangling
+RECOVERY = {"mode": "local_then_global", "tangled_start": "global", "untangle_active": 0.3, "improve_active": 0.3,
+            "untangle_share": 0.6}
+
+
+def fine_gate(bs, min_sj):
+    """(passed, min scaled Jacobian, inverted cells) over all fine cells."""
+    from hexdp.core.blockstructure import grid_cells, hex_corner_jacobians
+
+    js, inv = [], 0
+    for G in bs.grids:
+        J = hex_corner_jacobians(bs.fine_points[grid_cells(G)]).min(1)
+        js.append(float(J.min()))
+        inv += int((J <= 0).sum())
+    m = min(js)
+    return (inv == 0 and m >= min_sj), m, inv
+
+
+class GateBlockOptOp:
+    """block_opt only when the validity gate fails (0 inverted cells, min sJ >= min_sj)."""
+
+    name = "gate_block_opt"
+    params = {
+        "min_sj": ParamSpec(0.05, "gate: min scaled Jacobian of the fine cells", lower=0),
+        "time_limit": ParamSpec(900.0, "block_opt time limit", unit="s", lower=0),
+        "threads": ParamSpec(4, "block_opt torch threads", lower=1),
+    }
+
+    def applicable(self, bs, geo):
+        if not bs.grids:
+            return Score.no("needs the fine block grids", missing=("fine grids",))
+        return Score(0.5, ["gate check, block_opt on failure"])
+
+    def apply(self, bs, geo, params, ctx):
+        from hexdp.opt import block_opt
+
+        ok, m, inv = fine_gate(bs, params["min_sj"])
+        rep = {"input": {"min_sj": m, "inverted": inv, "gate": ok}, "ran": not ok}
+        if not ok:
+            p = dict(RECOVERY, time_limit=params["time_limit"])
+            out, r = block_opt.run(bs, p, verbose=True, threads=params["threads"], workspace=ctx.workspace)
+            r.pop("log", None)
+            rep["block_opt"] = r
+            if r.get("accepted"):
+                # block_opt keeps topology and counts: carry the strategy's roles, interfaces and helpers over
+                for k in ("face_info", "interfaces"):
+                    if not getattr(out, k, None):
+                        setattr(out, k, getattr(bs, k))
+                for k, v in bs.meta.items():
+                    out.meta.setdefault(k, v)
+                for k in ("_passage", "_roles"):
+                    if hasattr(bs, k):
+                        setattr(out, k, getattr(bs, k))
+                out.meta["block_opt"] = True
+                bs = out
+            ok2, m2, inv2 = fine_gate(bs, params["min_sj"])
+            rep["output"] = {"min_sj": m2, "inverted": inv2, "gate": ok2, "accepted": bool(r.get("accepted"))}
+        (ctx.workspace / "gate_block_opt.json").write_text(json.dumps(rep, indent=1, default=float))
+        ctx.decide("gate_block_opt", "block_opt" if not ok else "pass",
+                   [f"input min sJ {m:.4f}, inverted {inv}"] + ([f"output {rep['output']}"] if not ok else []))
+        return bs

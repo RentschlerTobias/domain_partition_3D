@@ -15,6 +15,17 @@ from hexdp.contracts import ParamSpec, Score
 
 TOPOLOGIES = ("c5", "o4w", "o4", "h6")
 
+# named c5 layouts (same 5-block topology, different vertex / cut placement), see layout2d.build_c5
+LAYOUTS = {
+    # main default: TE vertex at the largest mu, Hermite wake cut (axial at the outlet)
+    "main": {"c5": {}},
+    # TE vertex at the camber tip, cut leaving the TE in the TE direction and following the periodic sides, wake
+    # resolution doubled (a guide vane wake turns with the periodic sides behind it)
+    "camber": {"c5": {"te_point": "camber", "cut": "blend", "outer_uniform": 0.0, "wake_grading": True}, "n_te": 32},
+    # G3 options: periodic-relative cut, outer wake nodes at the cut's mu, graded wake
+    "periodic": {"c5": {"cut": "periodic", "outer_uniform": 0.0, "wake_grading": True}},
+}
+
 
 class TurboPassageStrategy:
     """Periodic turbomachinery blade passage (hub, shroud, inlet, outlet, periodic pair, blade): blade-to-blade
@@ -33,6 +44,21 @@ class TurboPassageStrategy:
         "span_first": ParamSpec(0.01, "first cell at hub and shroud, fraction of the channel height", lower=0, upper=0.5),
         "bl_first": ParamSpec(0.01, "first cell at the blade, fraction of the wall-normal grid line", lower=0, upper=0.5),
         "smooth_iters": ParamSpec(5000, "max. Winslow iterations per layer", lower=1),
+        # c5 layout options (layout2d.build_c5); the defaults keep the behaviour of main
+        "te_point": ParamSpec("max_mu", "c5 trailing edge vertex: max_mu, chord, or camber (the point farthest along "
+                              "the camber line at the TE: the same physical place on every layer)",
+                              choices=("max_mu", "chord", "camber")),
+        "cut": ParamSpec("hermite", "c5 wake cut: hermite (axial at the outlet), periodic (keeps its relative "
+                         "position between the periodic sides), blend (leaves the TE in the TE direction, then "
+                         "turns onto the periodic-relative curve)", choices=("hermite", "periodic", "blend")),
+        "cut_blend": ParamSpec(0.3, "cut=blend: fraction of the wake over which the cut turns onto the "
+                               "periodic-relative curve", lower=0.01, upper=1.0),
+        "outer_uniform": ParamSpec(1.0, "c5: 1 = outer wake nodes uniform in mu, 0 = at the mu of the cut nodes",
+                                   lower=0.0, upper=1.0),
+        "wake_grading": ParamSpec(False, "c5: the blade-normal grading fades out along the wake cut"),
+        "layouts": ParamSpec("custom", "comma list of c5 layouts tried in order until one passes the gate: custom "
+                             "(the options above) or a preset of LAYOUTS"),
+        "gate_sj": ParamSpec(0.05, "gate for the layout choice: min scaled Jacobian of the fine cells", lower=0),
     }
 
     def applicable(self, geo, features):
@@ -50,17 +76,103 @@ class TurboPassageStrategy:
         return Score(0.9, ["closed periodic blade passage: " + ", ".join(f"{k}={v}" for k, v in roles.items())] + notes)
 
     def run(self, geo, features, params, ctx):
-        from hexdp.strategies.turbo.build import TurboParams, build_passage
+        """Build with the first layout of ``layouts`` that passes the gate (0 inverted fine cells, min sJ >=
+        ``gate_sj``); when none passes, the best one (fewest inverted cells, then highest min sJ) is returned and
+        the workflow's recovery op (gate_block_opt) takes over. Every layout has the same 5-block topology."""
+        from hexdp.strategies.turbo.build import TurboParams, build_passage, fine_quality
         from hexdp.strategies.turbo.layout2d import Counts
 
-        prm = TurboParams(topology=params["topology"],
-                          counts=Counts(n_le=params["n_le"], n_side=params["n_side"], n_te=params["n_te"],
-                                        n_r=params["n_r"]),
-                          n_span=params["n_span"], span_first=params["span_first"], bl_first=params["bl_first"],
-                          smooth_iters=params["smooth_iters"])
-        bs, info = build_passage(geo.path, params["roles"] or None, prm)
+        tries, best = [], None
+        for name in [x.strip() for x in str(params["layouts"]).split(",") if x.strip()]:
+            if name == "custom":
+                c5 = {"te_point": params["te_point"], "cut": params["cut"], "cut_blend": params["cut_blend"],
+                      "outer_uniform": params["outer_uniform"], "wake_grading": params["wake_grading"]}
+                n_te = params["n_te"]
+            elif name in LAYOUTS:
+                c5, n_te = dict(LAYOUTS[name]["c5"]), LAYOUTS[name].get("n_te", params["n_te"])
+            else:
+                raise ValueError(f"turbo_passage: unknown layout {name!r} (custom, {', '.join(LAYOUTS)})")
+            prm = TurboParams(topology=params["topology"],
+                              counts=Counts(n_le=params["n_le"], n_side=params["n_side"], n_te=n_te,
+                                            n_r=params["n_r"]),
+                              n_span=params["n_span"], span_first=params["span_first"], bl_first=params["bl_first"],
+                              smooth_iters=params["smooth_iters"], c5=c5)
+            try:
+                bs, info = build_passage(geo.path, params["roles"] or None, prm)
+            except Exception as exc:  # noqa: BLE001 - a layout that fails to build is skipped
+                tries.append({"layout": name, "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            q = fine_quality(bs)
+            tries.append({"layout": name, "min_sj": q["min_sj"], "inverted": q["inverted"], "n_te": n_te})
+            info.update(layout=name, layout_c5=c5)
+            key = (q["inverted"] == 0, -q["inverted"], q["min_sj"])
+            if best is None or key > best[0]:
+                best = (key, bs, info)
+            if q["inverted"] == 0 and q["min_sj"] >= params["gate_sj"]:
+                break
+        if best is None:
+            raise RuntimeError(f"turbo_passage: no layout built: {tries}")
+        _, bs, info = best
+        info["layout_tries"] = tries
+        bs.meta["turbo"] = info
         (ctx.workspace / "turbo_passage.json").write_text(json.dumps(info, indent=1, default=float))
-        ctx.decide("turbo_passage", f"{info['blocks']} blocks ({prm.topology})",
+        ctx.decide("turbo_passage", f"{info['blocks']} blocks ({params['topology']}, layout {info['layout']})",
                    [f"pitch {info['pitch_deg']:.4f} deg, rotation fit rms {info['rotation_rms']:.1e}",
-                    f"periodic node match {info['periodic_match']}", *info["notes"]])
+                    f"periodic node match {info['periodic_match']}", f"layouts tried: {tries}", *info["notes"]])
         return bs
+
+
+class TurboSectorStrategy:
+    """Bladeless periodic sector of a channel of revolution (draft tube, diffuser): one block, graded at hub and
+    shroud, periodic faces conforming by construction (hexdp.strategies.turbo.sector)."""
+
+    name = "turbo_sector"
+    params = {
+        "roles": ParamSpec("", "roles file (hub, shroud, inlet, outlet, periodic_a, periodic_b)", kind="path"),
+        "n_t": ParamSpec(60, "cells inlet -> outlet", lower=2),
+        "n_span": ParamSpec(24, "cells hub -> shroud", lower=2),
+        "n_theta": ParamSpec(24, "cells over the sector angle", lower=2),
+        "span_first": ParamSpec(0.01, "first cell at hub and shroud, fraction of the channel height", lower=0,
+                                upper=0.5),
+    }
+
+    def applicable(self, geo, features):
+        from hexdp.core.geometry import Source
+
+        if geo.source is not Source.CAD or not geo.path:
+            return Score.no("needs the sector as CAD (BREP/STEP)", missing=("cad",))
+        return Score(0.5, ["periodic sector of revolution without blades (roles file required)"])
+
+    def run(self, geo, features, params, ctx):
+        from hexdp.strategies.turbo.sector import build_sector
+
+        bs, info = build_sector(geo.path, params["roles"], n_t=params["n_t"], n_span=params["n_span"],
+                                n_theta=params["n_theta"], span_first=params["span_first"])
+        (ctx.workspace / "turbo_sector.json").write_text(json.dumps(info, indent=1, default=float))
+        ctx.decide("turbo_sector", "1 block", [f"pitch {info['pitch_deg']:.4f} deg", *info["notes"]])
+        return bs
+
+
+class TurboFoamExporter:
+    """OpenFOAM polyMesh of a turbo_passage / turbo_sector result (one patch per role, the periodic pair as cyclic
+    patches) and checkMesh; writes <path>.json with the checkMesh numbers. ``keep``: keep the polyMesh."""
+
+    name = "turbo_foam"
+    params = {"keep": ParamSpec(False, "keep the OpenFOAM case (else only checkMesh.log and the json stay)")}
+    formats = ("openfoam",)
+
+    def write(self, bs, path, params, ctx):
+        import shutil
+        from pathlib import Path
+
+        from hexdp.strategies.turbo import foam
+
+        case = Path(path)
+        rep = foam.check(bs, case)
+        js = case.with_suffix(".json")
+        js.write_text(json.dumps(rep, indent=1, default=str))
+        if not params["keep"]:
+            shutil.copy(case / "checkMesh.log", case.with_name(case.name + "_checkMesh.log"))
+            shutil.rmtree(case, ignore_errors=True)
+            return [js, case.with_name(case.name + "_checkMesh.log")]
+        return [js, case]

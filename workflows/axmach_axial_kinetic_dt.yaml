@@ -1,0 +1,20 @@
+# hexdp workflow: axmach axial_kinetic draft tube / diffuser sector (bladeless periodic sector of revolution) -> one block
+# (turbo_sector, graded at hub and shroud) -> block_opt only if the validity gate fails -> OpenFOAM checkMesh.
+#   hexdp run axmach_axial_kinetic_dt.yaml --set dir=<folder with passage.step and roles.json>
+parameters: {dir: null, threads: "4"}
+name: axmach_axial_kinetic_dt
+geometry: ${dir}/passage.step
+strategy:
+  - name: hexdp.strategies.turbo.plugin:TurboSectorStrategy
+    params: {roles: "${dir}/roles.json", n_t: 60, n_span: 24, n_theta: 24}
+ops:
+  - name: hexdp.ops.gate:GateBlockOptOp
+    params: {min_sj: 0.05, time_limit: 900, threads: "${threads}"}
+exporters:
+  - name: hexdp.export.plugins:VtkExporter
+  - name: hexdp.strategies.turbo.plugin:TurboFoamExporter
+  - name: axmach_npz:SampleNpzExporter
+    params: {params_json: "${dir}/params.json", topology: sector1, strategy: turbo_sector}
+workspace: ${dir}/hexdp
+resources: {cores: 4, timeout_s: 3600}
+accept: {valid: true, blocks: 1, min_sj: 0.05}

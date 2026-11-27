@@ -109,6 +109,53 @@ TE_BY_TURN = False
 TE_POINT = "max_mu"
 
 
+def _side_theta(B, i0, i1, mu):
+    """theta of the loop piece B[i0..i1] (a graph in mu near the trailing edge) at the given mu values."""
+    S = B[i0:i1 + 1] if i1 >= i0 else np.vstack([B[i0:], B[:i1 + 1]])
+    o = np.argsort(S[:, 0])
+    return np.interp(mu, S[o, 0], S[o, 1])
+
+
+def camber_te_index(B, c0=0.80, c1=0.95, plateau=1e-3, rounds=2):
+    """Trailing edge point = the loop point farthest in the direction of the camber line at the trailing edge.
+
+    The camber direction d is the line through the mid points between the two blade sides at the chordwise mu
+    fractions c0 and c1 (LE = smallest mu, start of B). On a round TE the farthest point in d is the point whose
+    normal is d (the tip of the TE circle seen along the camber line, the same physical place on every layer); on a
+    sharp TE it is the tip; on a blunt TE (a cut nearly normal to d) all points of the cut lie within ``plateau`` x
+    chord of the maximum and the arc-length middle of that plateau is taken. Starts from the point of largest mu
+    and repeats (the sides are split at the current TE estimate)."""
+    n = len(B)
+    i_te = int(np.argmax(B[:, 0]))
+    mu_le = B[0, 0]
+    chord = np.linalg.norm(B - B[0], axis=1).max()
+    for _ in range(rounds):
+        mu_te = B[i_te, 0]
+        m = mu_le + np.array([c0, c1]) * (mu_te - mu_le)
+        lo = _side_theta(B, 0, i_te, m)
+        up = _side_theta(B, i_te, n - 1, m)
+        mid = np.c_[m, 0.5 * (lo + up)]
+        d = mid[1] - mid[0]
+        if not np.isfinite(d).all() or np.linalg.norm(d) == 0:
+            return i_te
+        d /= np.linalg.norm(d)
+        proj = B @ d
+        near = B[:, 0] >= m[0]                    # only the TE region (the LE may be farther on a curved blade)
+        pmax = proj[near].max()
+        cand = np.where(near & (proj >= pmax - plateau * chord))[0]
+        # the plateau is one connected run around the maximum: take its middle along the loop
+        k = cand[np.argmax(proj[cand])]
+        run, cs = [k], set(cand.tolist())
+        for step in (1, -1):
+            j = k
+            while (j + step) % n in cs and len(run) < n:
+                j = (j + step) % n
+                run.append(j)
+        run = sorted(run, key=lambda j: (j - k + n // 2) % n)
+        i_te = int(run[len(run) // 2])
+    return i_te
+
+
 def make_loop(layer: Layer, te_point: str | None = None) -> Loop:
     B, uv = layer.blade, layer.blade_uv
     i_le = int(np.argmin(B[:, 0]))
@@ -131,6 +178,12 @@ def make_loop(layer: Layer, te_point: str | None = None) -> Loop:
         i_te = int(cand[np.argmax(turn[cand])])
     elif (te_point or TE_POINT) == "chord":
         i_te = int(np.argmax(np.linalg.norm(B - B[0], axis=1)))
+    elif (te_point or TE_POINT) == "camber":
+        i_te = camber_te_index(B)
+    elif (te_point or TE_POINT) == "mid":
+        # half way (along the loop) between the point of largest mu and the camber tip
+        i1, i2 = int(np.argmax(B[:, 0])), camber_te_index(B)
+        i_te = (i1 + i2) // 2 if abs(i1 - i2) < len(B) // 2 else int(np.mod((i1 + i2 + len(B)) // 2, len(B)))
     else:
         i_te = int(np.argmax(B[:, 0]))
     # curvature from a periodic spline over arc length
@@ -686,7 +739,7 @@ def build_o4_winslow(layer: Layer, cnt: Counts, *, c_le=0.08, c_te=0.92, w_curv=
 # ------------------------------------------------------------------------------------------- c5: C-grid + wake
 def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, iters=5000, n_cut=None,
              tan0=1.0, outer_uniform=1.0, X_init=None, warm_iters=400, te_d=0.0, cut="hermite",
-             wake_grading=False, te_point=None) -> Mesh2D:
+             wake_grading=False, te_point=None, cut_blend=0.3) -> Mesh2D:
     """C-grid around the blade with a wake cut from the trailing edge to the outlet: five blocks (two wake
     blocks, lower side, LE cap, upper side). The trailing edge is a block vertex with four cells around it, so a
     sharp (or blunt) trailing edge is meshed without the ~180 degree cells an O-grid needs there. One structured
@@ -747,11 +800,19 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     tt = one_sided(n_cut, min(h_te / D, 0.5 / n_cut))
     H = np.c_[2 * tt**3 - 3 * tt**2 + 1, tt**3 - 2 * tt**2 + tt, -2 * tt**3 + 3 * tt**2, tt**3 - tt**2]
     cut_mode = cut
-    if cut == "periodic":
+    if cut in ("periodic", "blend"):
         f_te = (th_up(T[0]) - T[1]) / P
         mu_c = T[0] + tt * (mu_out - T[0])
         blend = 3 * tt**2 - 2 * tt**3
-        cut = np.c_[mu_c, th_up(mu_c) - P * (f_te + (0.5 - f_te) * blend)]                     # TE .. W
+        th_c = th_up(mu_c) - P * (f_te + (0.5 - f_te) * blend)
+        if cut == "blend" and d0[0] > 1e-3:
+            # leave the TE in the TE direction d0 (no kink between blade and cut), then turn smoothly onto the
+            # periodic-relative curve within the first cut_blend of the wake
+            x = np.clip((mu_c - T[0]) / max(cut_blend * (mu_out - T[0]), 1e-300), 0, 1)
+            w = 3 * x**2 - 2 * x**3
+            th_lin = T[1] + d0[1] / d0[0] * (mu_c - T[0])
+            th_c = (1 - w) * th_lin + w * th_c
+        cut = np.c_[mu_c, th_c]                                                                # TE .. W
     else:
         cut = H[:, :1] * T + H[:, 1:2] * d0 * (tan0 * D) + H[:, 2:3] * W + H[:, 3:4] * np.array([1.0, 0.0]) * D
     S0 = np.vstack([cut[::-1][:-1], B, cut[1:]])                                     # j = 0 row
@@ -760,7 +821,7 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     ccut = _cum(cut) / _cum(cut)[-1]
     ccut = (1 - outer_uniform) * ccut + outer_uniform * np.linspace(0, 1, len(ccut))
     m_wake = mu_t + ccut[::-1] * (mu_out - mu_t)                                    # mu_out .. mu_t
-    if cut_mode == "periodic" and outer_uniform == 0.0:
+    if cut_mode in ("periodic", "blend") and outer_uniform == 0.0:
         m_wake = cut[::-1, 0]                       # outer wake nodes at the mu of the cut nodes
     mlow = loop.at(b_low)[0][:, 0]
     mup = loop.at(b_up)[0][::-1][:, 0]

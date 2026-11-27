@@ -417,7 +417,7 @@ def analyse(cad: Cad, roles: dict[str, list[int]] | None = None) -> Passage:
     if roles is None:
         roles, n = identify_roles(cad)
         notes += n
-    missing = [r for r in ROLES if not roles.get(r)]
+    missing = [r for r in ROLES if not roles.get(r) and r != "blade"]    # no blade: a bladeless sector
     if missing:
         raise ValueError(f"passage: roles missing: {missing}")
     for r in ROLES:

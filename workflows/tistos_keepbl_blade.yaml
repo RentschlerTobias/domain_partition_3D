@@ -1,0 +1,33 @@
+# hexdp workflow: tistos runner passage (fluid, boundary layers kept) as a 16-block structure incl. the blade,
+# on the exact dtOO geometry, with the fine hex mesh + checkMesh and the sample files of the dataset
+# tistos_keepbl_blade_2026-11-26. One workflow for the whole chain of ONE sample:
+#   dtOO case -> tet_prep -> AlgoHex -> beam collapse -> divisions -> core sample.npz   (keep-BL core, 12 blocks)
+#   -> blade_ring B1-B7 (blade O-ring, 4 blocks; fine mesh; checkMesh) -> gate -> block_opt recovery if the gate fails
+# Stages whose output exists in the workspace are skipped; `reuse` copies the files of the finished core of the
+# sample in, so AlgoHex is NOT rerun (omit the files to run the whole chain: needs 4+ cores and minutes to hours).
+#   hexdp run tistos_keepbl_blade.yaml --set sample=tistos_s1_0002        # needs hexdp importable (PYTHONPATH=src)
+#   hexdp batch tistos_keepbl_blade.yaml --each sample=@ids.txt --workspace /path/to/runs
+# Gate (accepted run): conforming, watertight, 0 inverted cells, 0 negative volumes, min scaled Jacobian >= 0.05
+# (checkMesh non-orthogonality and face-tet / determinant warnings are recorded in result/report.json, not gated).
+# Outputs: <workspace>/result/{report.json, blocks_blade.npz, blocks_blade.vtk, mesh.vtk, checkMesh.log, ...};
+# report.json carries strategy / topology / path (pipeline | block_opt), stages with wall times and the gate numbers.
+# The strategy is referenced by module path so that the workflow also runs from a source tree (PYTHONPATH=src).
+parameters:
+  sample: tistos_s1_0131
+  cores_dir: /opt/stack/datasets/tistos_fluid_keepbl_2026-11-17/samples
+  cases_dir: /work/scratch/bladeins_2026-11-25/src/datagen_keepbl/runs
+name: ${sample}
+geometry: ${cores_dir}/${sample}/params.json
+strategy:
+  - name: hexdp.strategies.blade_ring.plugin:TistosKeepBLBladeStrategy
+    params: {target_h: 0.05, opt_fallback: true, opt_time: 900, opt_threads: 4, hausdorff_tol: 0.1}
+reuse:
+  - {path: "${cores_dir}/${sample}/blocks.vtk", optional: true}
+  - {path: "${cores_dir}/${sample}/blocks.divisions.json", optional: true}
+  - {path: "${cores_dir}/${sample}/tet.vtk", optional: true}
+  - {path: "${cores_dir}/${sample}/hex_hex_x.ovm", optional: true}
+  - {path: "${cores_dir}/${sample}/sample.npz", optional: true}
+  - {path: "${cases_dir}/${sample}/case", optional: true}
+exporters: []
+resources: {cores: 4, timeout_s: 3600}
+accept: {valid: true}

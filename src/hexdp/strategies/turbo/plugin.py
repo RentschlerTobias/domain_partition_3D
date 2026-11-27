@@ -24,6 +24,8 @@ LAYOUTS = {
     # with n_te 16 vs 25/34 with main)
     "periodic": {"c5": {"cut": "periodic", "outer_uniform": 0.0, "wake_grading": True, "outer_side": "follow"},
                  "n_te": 32},
+    # the same with the default wake resolution (night T2 set: 29/34 with 16 wake cells, 24/34 with 32)
+    "periodic16": {"c5": {"cut": "periodic", "outer_uniform": 0.0, "wake_grading": True, "outer_side": "follow"}},
     # TE vertex at the camber tip, cut leaving the TE in the TE direction, then following the periodic sides, wake
     # resolution doubled (a guide vane wake turns with the periodic sides behind it), outer side nodes following
     "camber": {"c5": {"te_point": "camber", "cut": "blend", "outer_uniform": 0.0, "wake_grading": True,

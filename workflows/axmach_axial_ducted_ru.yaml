@@ -10,7 +10,7 @@ name: axmach_axial_ducted_ru
 geometry: ${dir}/passage.step
 strategy:
   - name: hexdp.strategies.turbo.plugin:TurboPassageStrategy
-    params: {roles: "${dir}/roles.json", topology: c5, layouts: "periodic,main,camber"}
+    params: {roles: "${dir}/roles.json", topology: c5, layouts: "periodic,periodic16,main,camber"}
 ops:
   - name: hexdp.ops.gate:GateBlockOptOp
     params: {min_sj: 0.05, time_limit: 900, threads: "${threads}", max_inverted: 30}

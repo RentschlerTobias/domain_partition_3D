@@ -153,6 +153,7 @@ def run_strategy(wf: dict, wf_path: Path, values: dict, ws: Path, cores: int, cp
                                               "parameters": case.parameters}))
     stages = lambda kind, specs: [Stage(registry.load(kind, s.name), s.params) for s in specs]  # noqa: E731
     timings: dict = {}
+    os.chdir(wf_path.parent)        # relative plugin paths (e.g. a pinned template) are relative to the workflow
     res = run_chain(geo, ctx, strategies=stages("strategies", case.strategies), ops=stages("ops", case.ops),
                     discretiser=stages("discretisers", [case.discretiser])[0] if case.discretiser else None,
                     filler=stages("fillers", [case.filler])[0] if case.filler else None, timings=timings)
@@ -251,6 +252,57 @@ def checkmesh(bs, strategy: str, case_dir: Path) -> dict:
     return rep
 
 
+# ------------------------------------------------------------------------------------------ recovery
+def _recover(bs, gt, fam, min_sj, rep, out, ctx):
+    """block_opt attempts in the order of ``family.recovery`` (one dict or a list), each from the pipeline
+    structure; the first result that its guard accepts AND that passes the gate is taken. A guard rejection is
+    never used. Raises SampleError fail_guard (no accepted result) / fail_gate (accepted but below the gate)."""
+    from hexdp.opt.block_opt import run as block_opt
+    chain = fam["recovery"] if isinstance(fam["recovery"], list) else [fam["recovery"]]
+    tries = []
+    rep["stages"]["block_opt"] = tries
+    passage = getattr(bs, "_passage", None)
+    any_accepted = False
+    for n, r in enumerate(chain):
+        if r.get("name", "block_opt") != "block_opt":
+            raise ValueError(f"unknown recovery {r.get('name')!r}")
+        p = {**RECOVERY_DEFAULT, **(r.get("params") or {})}
+        for k in ("dofs", "local_dofs"):
+            if isinstance(p.get(k), str):
+                p[k] = tuple(x.strip() for x in p[k].split(",") if x.strip())
+        threads = int(p.pop("threads", 4))
+        t = time.time()
+        bs2, orep = block_opt(bs, p, verbose=False, threads=threads, workspace=ctx.workspace)
+        orep.pop("log", None)
+        (out / f"block_opt_{n}.json").write_text(json.dumps(orep, indent=1, default=float))
+        tr = {"label": r.get("label", f"try{n}"), "wall_s": round(time.time() - t, 1), "accepted": orep.get("accepted"),
+              "input": orep.get("input"), "result": orep.get("result"), "rejected": orep.get("rejected"),
+              "hausdorff": {k: (orep.get("hausdorff") or {}).get(k) for k in ("before", "after", "ratio")},
+              "stop_reason": orep.get("stop_reason"), "params": {**p, "threads": threads}}
+        tries.append(tr)
+        if not orep.get("accepted"):
+            continue
+        any_accepted = True
+        if passage is not None and getattr(bs2, "_passage", None) is None:
+            bs2._passage = passage
+        # block_opt keeps the topology: transform entries it does not write (e.g. the axis point of a
+        # periodic pair, needed by the cyclic export) come from the input
+        for i_in, i_out in zip(bs.interfaces, bs2.interfaces):
+            if i_in.kind == i_out.kind and isinstance(i_in.transform, dict):
+                i_out.transform = {**i_in.transform, **(i_out.transform or {})}
+        t = time.time()
+        g2 = gate(bs2, min_sj)
+        tr["gate"] = {k: g2[k] for k in ("min_sj", "inverted", "watertight", "conforming", "structure_ok", "pass_mesh")}
+        tr["gate_wall_s"] = round(time.time() - t, 1)
+        if g2["pass_mesh"]:
+            rep["path"] = f"block_opt:{tr['label']}"
+            rep["stages"]["gate_block_opt"] = g2
+            return bs2, g2
+    if not any_accepted:
+        raise SampleError("fail_guard", "every block_opt result was rejected by its guard")
+    raise SampleError("fail_gate", "block_opt results accepted by the guard stay below the gate")
+
+
 # ------------------------------------------------------------------------------------------ one sample
 def run_sample(wf_path, out, params: dict | None = None, params_file=None, sample_id: str | None = None,
                cores: int = 1, cpu_list: str | None = None, keep_foam: bool = False) -> dict:
@@ -295,30 +347,7 @@ def run_sample(wf_path, out, params: dict | None = None, params_file=None, sampl
         rep["stages"]["gate_pipeline"] = {**gt, "wall_s": round(time.time() - t, 1)}
         rep["path"] = "pipeline"
         if not gt["pass_mesh"] and fam.get("recovery"):
-            r = fam["recovery"]
-            if r.get("name", "block_opt") != "block_opt":
-                raise ValueError(f"unknown recovery {r.get('name')!r}")
-            from hexdp.opt.block_opt import run as block_opt
-            p = {**RECOVERY_DEFAULT, **(r.get("params") or {})}
-            threads = int(p.pop("threads", 4))
-            t = time.time()
-            passage = getattr(bs, "_passage", None)
-            bs2, orep = block_opt(bs, p, verbose=False, threads=threads, workspace=ctx.workspace)
-            orep.pop("log", None)
-            (out / "block_opt.json").write_text(json.dumps(orep, indent=1, default=float))
-            rep["stages"]["block_opt"] = {"wall_s": round(time.time() - t, 1), "accepted": orep.get("accepted"),
-                                          "input": orep.get("input"), "result": orep.get("result"),
-                                          "hausdorff": orep.get("hausdorff"), "stop_reason": orep.get("stop_reason"),
-                                          "params": {**p, "threads": threads}}
-            if not orep.get("accepted"):
-                raise SampleError("fail_guard", "block_opt result rejected by its guard")
-            if passage is not None and getattr(bs2, "_passage", None) is None:
-                bs2._passage = passage
-            bs = bs2
-            rep["path"] = "block_opt"
-            t = time.time()
-            gt = gate(bs, min_sj)
-            rep["stages"]["gate_block_opt"] = {**gt, "wall_s": round(time.time() - t, 1)}
+            bs, gt = _recover(bs, gt, fam, min_sj, rep, out, ctx)
         # 4 checkMesh
         cm = {}
         if fam.get("checkmesh", True):

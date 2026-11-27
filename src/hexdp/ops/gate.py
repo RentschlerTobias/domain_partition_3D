@@ -60,9 +60,14 @@ class GateBlockOptOp:
             rep["block_opt"] = r
             if r.get("accepted"):
                 # block_opt keeps topology and counts: carry the strategy's roles, interfaces and helpers over
-                for k in ("face_info", "interfaces"):
-                    if not getattr(out, k, None):
-                        setattr(out, k, getattr(bs, k))
+                # the strategy's roles and periodic interface (with its transform) stay valid: block_opt moves
+                # nodes only, the corner ids and so the face keys are the same
+                faces = out.faces()
+                if all(k in faces for k in bs.face_info):
+                    out.face_info = dict(bs.face_info)
+                    out.interfaces = list(bs.interfaces)
+                else:
+                    raise RuntimeError("gate_block_opt: block_opt renumbered the block faces; roles cannot be kept")
                 for k, v in bs.meta.items():
                     out.meta.setdefault(k, v)
                 for k in ("_passage", "_roles"):

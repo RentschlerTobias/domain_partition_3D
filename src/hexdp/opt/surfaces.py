@@ -75,7 +75,7 @@ def from_cad_npz(path, names: dict) -> dict:
     return out
 
 
-def write_cad_npz(cad_path, tags, path, size_rel=0.004) -> Path:
+def write_cad_npz(cad_path, tags, path, size_rel=0.001) -> Path:
     """Triangulate the CAD faces ``tags`` (gmsh, element size size_rel x bounding box diagonal) into ``path``."""
     from hexdp.strategies.turbo.passage import Cad
 

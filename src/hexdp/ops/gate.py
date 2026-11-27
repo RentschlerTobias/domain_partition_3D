@@ -46,6 +46,8 @@ class GateBlockOptOp:
                                        "the start is not checked by the Hausdorff guard (blade deviation seen: "
                                        "1.2e-3 of the diagonal vs 7e-5 for turbo_passage)"),
         "cad_surfaces": ParamSpec(True, "give block_opt the CAD faces (triangulated) as reference surfaces"),
+        "cad_size_rel": ParamSpec(0.001, "element size of that triangulation, fraction of the bounding box diagonal",
+                                  lower=1e-5),
         "stop_sj": ParamSpec(0.1, "block_opt stops as soon as min sJ reaches this (saves time; 0 = run to the limit)",
                              lower=0),
     }
@@ -70,7 +72,7 @@ class GateBlockOptOp:
                 # block_opt's reference surfaces = the CAD faces themselves (else the start boundary, against
                 # which every tangential node move on a curved wall counts as a Hausdorff growth)
                 from hexdp.opt.surfaces import write_cad_npz
-                write_cad_npz(path, list(names), ctx.workspace / "cad_surfaces.npz")
+                write_cad_npz(path, list(names), ctx.workspace / "cad_surfaces.npz", params["cad_size_rel"])
             out, r = block_opt.run(bs, p, verbose=True, threads=params["threads"], workspace=ctx.workspace)
             r.pop("log", None)
             rep["block_opt"] = r

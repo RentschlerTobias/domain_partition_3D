@@ -173,18 +173,28 @@ def fine_cells(bs):
 
 
 def conforming(bs, H) -> dict:
-    """Fine mesh conforming: no two distinct fine nodes at the same place (a non-welded interface) among the nodes
-    the cells use, and every cell face shared by at most two cells."""
+    """Fine mesh conforming: no boundary face that coincides with another boundary face (an interface whose two
+    sides were not welded), every cell face shared by at most two cells. Coincident node pairs are only reported:
+    a pinch point/edge of the domain (two walls touching) has them in a valid mesh."""
     from scipy.spatial import cKDTree
+    from hexdp.datagen.sample_npz import FACES
     used = np.unique(H)
     X = bs.fine_points[used]
     diag = float(np.linalg.norm(X.max(0) - X.min(0)))
     pairs = cKDTree(X).query_pairs(1e-9 * diag)
-    from hexdp.datagen.sample_npz import FACES
     F = np.sort(H[:, np.array(FACES)].reshape(-1, 4), 1)
-    _, cnt = np.unique(F, axis=0, return_counts=True)
-    return {"duplicate_nodes": len(pairs), "faces_over_2": int((cnt > 2).sum()),
-            "ok": len(pairs) == 0 and not (cnt > 2).any()}
+    u, cnt = np.unique(F, axis=0, return_counts=True)
+    bnd = u[cnt == 1]
+    C = bs.fine_points[bnd].mean(1)
+    tree = cKDTree(C)
+    close = tree.query_pairs(1e-9 * diag)
+    same = 0
+    for i, j in close:                     # same centroid: same 4 corner positions?
+        A = np.sort(np.round(bs.fine_points[bnd[i]] / (1e-9 * diag)), 0)
+        B = np.sort(np.round(bs.fine_points[bnd[j]] / (1e-9 * diag)), 0)
+        same += int(np.abs(A - B).max() <= 1)
+    return {"duplicate_nodes": len(pairs), "coincident_boundary_faces": same, "faces_over_2": int((cnt > 2).sum()),
+            "ok": same == 0 and not (cnt > 2).any()}
 
 
 def gate(bs, min_sj: float) -> dict:

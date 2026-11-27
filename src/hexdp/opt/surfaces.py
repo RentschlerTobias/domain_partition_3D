@@ -64,6 +64,33 @@ def from_rotor_npz(path, names: dict) -> dict:
     return out
 
 
+def from_cad_npz(path, names: dict) -> dict:
+    """{surface tag: (A, B, C)} from a CAD face triangulation written by ``write_cad_npz`` (keys P_<tag>, T_<tag>)."""
+    z = np.load(path)
+    out = {}
+    for t in names:
+        if f"P_{int(t)}" in z.files:
+            P, T = z[f"P_{int(t)}"], z[f"T_{int(t)}"]
+            out[int(t)] = (P[T[:, 0]], P[T[:, 1]], P[T[:, 2]])
+    return out
+
+
+def write_cad_npz(cad_path, tags, path, size_rel=0.004) -> Path:
+    """Triangulate the CAD faces ``tags`` (gmsh, element size size_rel x bounding box diagonal) into ``path``."""
+    from hexdp.strategies.turbo.passage import Cad
+
+    with Cad(cad_path) as cad:
+        lo, hi = np.min([cad.face_samples(f, 4).min(0) for f in cad.faces], 0), \
+            np.max([cad.face_samples(f, 4).max(0) for f in cad.faces], 0)
+        tri = cad.mesh_faces(size_rel * float(np.linalg.norm(hi - lo)))
+    arrays = {}
+    for t in tags:
+        if int(t) in tri:
+            arrays[f"P_{int(t)}"], arrays[f"T_{int(t)}"] = tri[int(t)]
+    np.savez_compressed(path, **arrays)
+    return Path(path)
+
+
 def grid_sampler(S):
     """sampler of a structured surface grid S (nu, nv, 3)."""
     return lambda: grid_tris(np.asarray(S, float))
@@ -115,6 +142,11 @@ def auto(bs, workspace=None) -> tuple[dict, str]:
     for d in [workspace, *(Path(bs.meta[k]).parent for k in ("source",) if bs.meta.get(k))]:
         if d is None:
             continue
+        f = Path(d) / "cad_surfaces.npz"
+        if f.exists() and names:
+            tris = from_cad_npz(f, names)
+            if tris:
+                return tris, f"CAD face triangulation {f} for tags {sorted(tris)}"
         f = Path(d) / "rotor.npz"
         if f.exists() and names:
             tris = from_rotor_npz(f, names)

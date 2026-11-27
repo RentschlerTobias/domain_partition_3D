@@ -41,6 +41,7 @@ class GateBlockOptOp:
         "threads": ParamSpec(4, "block_opt torch threads", lower=1),
         "max_inverted": ParamSpec(-1, "run block_opt only when at most this many fine cells are inverted (a time "
                                   "budget for datasets: heavily tangled starts were never recovered; -1 = always)"),
+        "cad_surfaces": ParamSpec(True, "give block_opt the CAD faces (triangulated) as reference surfaces"),
         "stop_sj": ParamSpec(0.1, "block_opt stops as soon as min sJ reaches this (saves time; 0 = run to the limit)",
                              lower=0),
     }
@@ -59,10 +60,23 @@ class GateBlockOptOp:
                "skipped_inverted": bool(not ok and hopeless)}
         if not ok and not hopeless:
             p = dict(RECOVERY, time_limit=params["time_limit"], stop_sj=params["stop_sj"])
+            names = bs.meta.get("surface_names") or {}
+            path = str(getattr(geo, "path", "") or "")
+            if params["cad_surfaces"] and names and path.lower().endswith((".step", ".stp", ".brep")):
+                # block_opt's reference surfaces = the CAD faces themselves (else the start boundary, against
+                # which every tangential node move on a curved wall counts as a Hausdorff growth)
+                from hexdp.opt.surfaces import write_cad_npz
+                write_cad_npz(path, list(names), ctx.workspace / "cad_surfaces.npz")
             out, r = block_opt.run(bs, p, verbose=True, threads=params["threads"], workspace=ctx.workspace)
             r.pop("log", None)
             rep["block_opt"] = r
-            if r.get("accepted"):
+            # block_opt's own contract: a rejected result keeps the input, or, when the periodic sides were coupled,
+            # the coupled start (its TFI re-fill with both periodic sides matched). That start is used when it
+            # passes the gate (flag coupled_start); a rejected optimised result is never used.
+            use_start = (not r.get("accepted") and r.get("coupled") and out is not bs
+                         and fine_gate(out, params["min_sj"])[0])
+            rep["coupled_start"] = bool(use_start)
+            if r.get("accepted") or use_start:
                 # block_opt keeps topology and counts: carry the strategy's roles, interfaces and helpers over
                 # the strategy's roles and periodic interface (with its transform) stay valid: block_opt moves
                 # nodes only, the corner ids and so the face keys are the same
@@ -80,7 +94,8 @@ class GateBlockOptOp:
                 out.meta["block_opt"] = True
                 bs = out
             ok2, m2, inv2 = fine_gate(bs, params["min_sj"])
-            rep["output"] = {"min_sj": m2, "inverted": inv2, "gate": ok2, "accepted": bool(r.get("accepted"))}
+            rep["output"] = {"min_sj": m2, "inverted": inv2, "gate": ok2, "accepted": bool(r.get("accepted")),
+                             "coupled_start": bool(use_start)}
         (ctx.workspace / "gate_block_opt.json").write_text(json.dumps(rep, indent=1, default=float))
         what = "pass" if ok else ("skipped: too many inverted cells" if hopeless else "block_opt")
         ctx.decide("gate_block_opt", what,

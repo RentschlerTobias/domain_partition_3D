@@ -20,8 +20,10 @@ LAYOUTS = {
     # main default: TE vertex at the largest mu, Hermite wake cut (axial at the outlet)
     "main": {"c5": {}},
     # periodic-relative wake cut, outer wake nodes at the cut's mu, graded wake, outer side nodes following the
-    # blade nodes (dev set: runner 9/20, night T2 29/34 valid vs 7/20, 25/34 with main)
-    "periodic": {"c5": {"cut": "periodic", "outer_uniform": 0.0, "wake_grading": True, "outer_side": "follow"}},
+    # blade nodes, wake resolution doubled (dev set: runner 11/20 with n_te 32, 9/20 with 16; night T2 29/34 valid
+    # with n_te 16 vs 25/34 with main)
+    "periodic": {"c5": {"cut": "periodic", "outer_uniform": 0.0, "wake_grading": True, "outer_side": "follow"},
+                 "n_te": 32},
     # TE vertex at the camber tip, cut leaving the TE in the TE direction, then following the periodic sides, wake
     # resolution doubled (a guide vane wake turns with the periodic sides behind it), outer side nodes following
     "camber": {"c5": {"te_point": "camber", "cut": "blend", "outer_uniform": 0.0, "wake_grading": True,

@@ -27,7 +27,10 @@ name = "radmer"
 PARTS = {"gv": "configGuideVane", "ru": "configRunner"}
 DEMO = os.environ.get("HEXDP_DTOO_RADMERIDIONAL", "/opt/stack/ext/dtOO/demo/radMeridional")
 CONFIG = "ConfigOptimization"
-RETRIES = (("interp", 1e-4), ("interp", 1e-5), ("approx", 1e-4), ("approx", 1e-5), ("interp", 1e-3))   # (fit, sew tol)
+# (fit, sew tol, uniform share of the blade along-parameter grid, see along_params); approx fits last: OCC hangs on
+# some of them (the geometry stage has a time limit)
+RETRIES = (("interp", 1e-4, 0.6), ("interp", 1e-4, 0.8), ("interp", 1e-5, 0.6), ("interp", 1e-4, 0.4),
+           ("interp", 1e-3, 0.6), ("approx", 1e-4, 0.6), ("approx", 1e-5, 0.6))
 
 
 def _imports():
@@ -83,6 +86,31 @@ def blade(g, cfg, dtOO):
     return out
 
 
+def along_params(bl, n=None, n_dense=4001, spans=(0.0, 0.5, 1.0), uniform=None):
+    """Along-parameter values for the blade fit grid: equidistributed in arc length + turning angle of the blade
+    sections (max over a few span positions). Uniform parameter steps undersample a closed, pointed edge (dtOO
+    closeU: the loop turns by ~180 deg within ~1 % of the parameter), the interpolating B-spline then oscillates
+    there and the blade surface gets a wavy, hooked TE (2026-11-27, radMer runner shroud). ``uniform``: share of
+    uniform parameter steps mixed in (a minimum spacing: grids clustered too hard at the tip gave BRepCheck-invalid
+    passages after the split, 3 of 6 runners at 0.0, 0 of 6 at 0.6)."""
+    n = int(n or 161)
+    uniform = 0.6 if uniform is None else float(uniform)
+    S = np.linspace(0.0, 1.0, n_dense)
+    w = np.zeros(n_dense - 1)
+    for t in spans:
+        X = np.array([[(p := bl.getPointPercent(float(s), float(t))).x(), p.y(), p.z()] for s in S])
+        d = np.diff(X, axis=0)
+        ds = np.linalg.norm(d, axis=1)
+        u = d / np.maximum(ds, 1e-300)[:, None]
+        turn = np.r_[0.0, np.arccos(np.clip((u[1:] * u[:-1]).sum(1), -1, 1))]
+        w = np.maximum(w, ds / max(ds.sum(), 1e-300) + turn / max(turn.sum(), 1e-300))
+    w = (1 - uniform) * w / w.sum() + uniform / len(w)      # share of uniform parameter steps (min spacing)
+    c = np.r_[0.0, np.cumsum(w)]
+    out = np.interp(np.linspace(0, c[-1], n), c, S)
+    out[0], out[-1] = 0.0, 1.0
+    return out
+
+
 def _face_from_grid(G, fit):
     from OCC.Core.Approx import Approx_ChordLength  # noqa: F401
     from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_MakeFace
@@ -108,7 +136,7 @@ def _extend(G, k_cols):
     return [[ext(r[0], r[1], k_cols)] + r + [ext(r[-1], r[-2], k_cols)] for r in G]
 
 
-def _passage(g, cfg, dtOO, fit, sew_tol, fuzzy=1e-4):
+def _passage(g, cfg, dtOO, fit, sew_tol, fuzzy=1e-4, uniform=0.6):
     from OCC.Core.BRepAlgoAPI import BRepAlgoAPI_Splitter
     from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
     from OCC.Core.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf
@@ -177,7 +205,7 @@ def _passage(g, cfg, dtOO, fit, sew_tol, fuzzy=1e-4):
     rot = gp_Trsf()
     rot.SetRotation(Z, -2 * math.pi / nB)
     per_b = [BRepBuilderAPI_Transform(f, rot, True).Shape() for f in per_a]
-    blade_f = _face_from_grid(_extend([[pt(bl.getPointPercent(s, t)) for t in T] for s in np.linspace(0, 1, 121)],
+    blade_f = _face_from_grid(_extend([[pt(bl.getPointPercent(s, t)) for t in T] for s in along_params(bl, uniform=uniform)],
                                       0.4), fit)    # crosses hub and shroud: the splitter cuts it
     box = [(f, r) for r, f in walls.items()] + [(f, "periodic_a") for f in per_a] + [(f, "periodic_b") for f in per_b]
     sew = BRepBuilderAPI_Sewing(sew_tol)
@@ -243,17 +271,20 @@ def build(part: str, params: dict, out: Path) -> Passage:
         try:
             tries = []
             last = None
-            for fit, st in RETRIES:
+            for fit, st, un in RETRIES:
                 try:
                     g = radMeridional.radMeridional()           # fresh dtOO containers per attempt (0.3 s)
                     g.createMeridional(mer, *CO.ConfigOptimization(meas).getCurves())
-                    p = _passage(g, cfg, dtOO, fit, st)
+                    p = _passage(g, cfg, dtOO, fit, st, uniform=un)
                 except PassageError as ex:
-                    tries.append([fit, st, ex.kind])
+                    print(f"radmer try fit={fit} sew_tol={st} uniform={un}: {ex}", flush=True)
+                    tries.append([fit, st, un, ex.kind])
                     last = ex
                     continue
                 ok = abs(p.info["balance"] - 1) < 1e-3 and is_valid(p.solid)
-                tries.append([fit, st, ok, p.info["balance"]])
+                tries.append([fit, st, un, ok, p.info["balance"]])
+                print(f"radmer try fit={fit} sew_tol={st} uniform={un}: ok={ok} balance={p.info['balance']} "
+                      f"t={time.time() - t0:.1f}s", flush=True)
                 if ok:
                     p.info["tries"] = tries
                     p.info["seconds_geometry"] = round(time.time() - t0, 1)

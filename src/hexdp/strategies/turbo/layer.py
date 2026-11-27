@@ -129,6 +129,11 @@ def _extrap(tt, t, mu):
 
 
 def _extend_graph(P, uv, m0, m1):
+    # the section may repeat a point (or step back by round-off) at its ends: keep strictly increasing mu, else
+    # the end slopes below divide by ~0 (radMer guide vane hub layer: first mu 1e283 -> NaN layer, 2026-11-27)
+    keep = np.r_[True, np.diff(np.maximum.accumulate(P[:, 0])) > 1e-9 * max(np.ptp(P[:, 0]), 1e-300)]
+    keep &= P[:, 0] >= np.maximum.accumulate(P[:, 0])
+    P, uv = P[keep], uv[keep]
     if P[0, 0] > m0:
         k = (P[1] - P[0]) / max(P[1, 0] - P[0, 0], 1e-300)
         ku = (uv[1] - uv[0]) / max(P[1, 0] - P[0, 0], 1e-300)

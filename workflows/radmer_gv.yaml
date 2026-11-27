@@ -1,0 +1,34 @@
+# hexdp family workflow: radMeridional (dtOO demo radMeridional, ConfigOptimization: parametrised radial machine)
+# GUIDE VANE passage, fluid, boundary layer at blade, hub and shroud; structured turbo_passage c5 topology = 5 blocks on
+# every sample.
+#   one prepared geometry:  hexdp run radmer_gv.yaml --set dir=<dtoo_passage output dir>
+#   one sample from params: python -m hexdp.datagen sample radmer_gv.yaml --out DIR --params params.json
+#   dataset:                python -m hexdp.datagen batch radmer_gv.yaml --out DS --seed S --pool N --n-valid 200 --cpus 0-31
+# Chain: radMer parameter box (every numeric configMeas / configGuideVane / configRunner entry x U(0.9, 1.1), nBlades
+# gv 21-27 / ru 12-18; scrambled Sobol, seeded; same sample id = same machine in radmer_gv and radmer_ru) ->
+# dtoo_passage (geometry only: conformal-map channel walls, periodic = blade mean plane +- half pitch, OCC split,
+# 7 roles, Pappus volume balance) -> turbo_passage (c5 layouts tried in order until one passes the gate) -> gate ->
+# block_opt recovery chain if the gate fails (guard rejection = FAIL) -> checkMesh (cyclic periodic pair) ->
+# sample.npz / report.json / blocks.vtk / mesh.vtk.
+parameters: {dir: /work/scratch/night_2026-11-24/samples/radmer/default/gv}
+name: radmer_gv
+geometry: ${dir}/passage.brep
+strategy:
+  - name: turbo_passage
+    params: {roles: "${dir}/roles.json", topology: c5, layouts: "periodic,periodic16,main,camber"}
+exporters: [vtk]
+resources: {cores: 1, timeout_s: 1800}
+accept: {valid: true, blocks: 5, min_sj: 0.05}
+family:
+  component: gv
+  topology: turbo_passage_c5
+  sampler: {kind: radmer}
+  geometry: {stage: dtoo_passage, machine: radmer, part: gv, timeout_s: 600}
+  gate: {min_sj: 0.05}
+  recovery:     # block_opt attempts in order, each from the pipeline structure; guard rejection = not used
+    - {label: local_edges, name: block_opt, params: {mode: local, dofs: "vertices,edges", local_dofs: edges, stop_sj: 0.1,
+                                                     time_limit: 600, threads: 4}}
+    - {label: lg-u5-t900, name: block_opt, params: {mode: local_then_global, tangled_start: global,
+                                                    untangle_active: 0.3, improve_active: 0.3, untangle_share: 0.6,
+                                                    time_limit: 900, threads: 4}}
+  checkmesh: true

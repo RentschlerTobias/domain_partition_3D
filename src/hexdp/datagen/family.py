@@ -66,7 +66,22 @@ def sample_params(fam: dict, n: int, seed: int | None = None) -> list[dict]:
         from hexdp.blocks.dtoo_passage.sampler import canada_samples
         rows, _box = canada_samples(n, seed)
         return rows
+    if s["kind"] == "radmer":
+        return _radmer_rows(n, seed)[0]
     raise ValueError(f"unknown sampler kind {s['kind']!r}")
+
+
+def _radmer_rows(n: int, seed: int) -> tuple[list, dict]:
+    """radMeridional box (dtoo_passage.sampler.radmer_samples): the defaults come from the dtOO demo
+    configuration, which imports dtOO -> sampled in a dtOO process, rows read back from its files."""
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as td:
+        subprocess.run([DTOO_PYTHON, "-m", "hexdp.blocks.dtoo_passage", "sample", "--machine", "radmer",
+                        "--n", str(n), "--seed", str(seed), "--out", td], check=True, env=_dtoo_env(),
+                       stdout=subprocess.DEVNULL)
+        rows = [json.loads((Path(td) / f"s_{i:02d}" / "params.json").read_text()) for i in range(n)]
+        box = json.loads((Path(td) / "box.json").read_text())["box"]
+    return rows, box
 
 
 def sampler_box(fam: dict) -> dict:
@@ -74,6 +89,8 @@ def sampler_box(fam: dict) -> dict:
         from hexdp.blocks.dtoo_passage.sampler import canada_box
         labels, lo, hi, c = canada_box()
         return {k: [float(a), float(b), float(x)] for k, a, b, x in zip(labels, lo, hi, c)}
+    if fam["sampler"]["kind"] == "radmer":
+        return _radmer_rows(1, 0)[1]
     return {}
 
 

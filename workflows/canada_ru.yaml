@@ -1,0 +1,26 @@
+# hexdp family workflow: canada (kinetic turbine, dtOO state E1_12685) RUNNER passage, fluid, boundary layer at
+# blade, hub and shroud; structured turbo_passage c5 topology = 5 blocks on every sample.
+#   one prepared geometry:  hexdp run canada_ru.yaml --set dir=<dtoo_passage output dir>
+#   one sample from params: python -m hexdp.datagen sample canada_ru.yaml --out DIR --params params.json
+#   dataset:                python -m hexdp.datagen batch canada_ru.yaml --out DS --seed S --pool N --n-valid 200 --cpus 0-31
+# Chain: canada parameter box (every gv/ru/dt constant +-10 %, scrambled Sobol) -> dtoo_passage (dtOO STEP route,
+# Boolean volume, 7 roles) -> turbo_passage -> gate -> block_opt (lg-u5-t900) if the gate fails -> checkMesh
+# (cyclic periodic pair) -> sample.npz / report.json / blocks.vtk / mesh.vtk.
+parameters: {dir: /work/scratch/night_2026-11-24/samples/canada/default/ru}
+name: canada_ru
+geometry: ${dir}/passage.brep
+strategy:
+  - name: turbo_passage
+    params: {roles: "${dir}/roles.json", topology: c5}
+exporters: [vtk]
+resources: {cores: 1, timeout_s: 1800}
+accept: {valid: true, blocks: 5, min_sj: 0.05}
+family:
+  component: ru
+  topology: turbo_passage_c5
+  sampler: {kind: canada}
+  geometry: {stage: dtoo_passage, machine: canada, part: ru, timeout_s: 300}
+  gate: {min_sj: 0.05}
+  recovery: {name: block_opt, params: {mode: local_then_global, tangled_start: global, untangle_active: 0.3,
+                                       improve_active: 0.3, untangle_share: 0.6, time_limit: 900, threads: 4}}
+  checkmesh: true

@@ -48,10 +48,36 @@ def group(kind: str) -> str:
     return f"hexdp.{kind}"
 
 
+def _entry_points(grp: str):
+    """Installed entry points of a group; when hexdp itself is not installed (run from a source tree with
+    PYTHONPATH=<tree>/src), the hexdp groups of the tree's pyproject.toml stand in for its own entries."""
+    eps = list(metadata.entry_points(group=grp))
+    if not any(ep.dist is not None and ep.dist.name == "hexdp" for ep in eps):
+        eps += _source_tree_entry_points(grp)
+    return eps
+
+
+def _source_tree_entry_points(grp: str):
+    from pathlib import Path
+
+    toml = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if not toml.is_file():
+        return []
+    try:
+        import tomllib
+        data = tomllib.loads(toml.read_text())
+    except Exception:  # noqa: BLE001 - no usable pyproject: nothing to add
+        return []
+    if data.get("project", {}).get("name") != "hexdp":
+        return []
+    table = data["project"].get("entry-points", {}).get(grp, {})
+    return [metadata.EntryPoint(name=n, value=v, group=grp) for n, v in table.items()]
+
+
 def entries(kind: str) -> list[PluginEntry]:
     """All plugins registered for ``kind``, sorted by name."""
     found = []
-    for ep in metadata.entry_points(group=group(kind)):
+    for ep in _entry_points(group(kind)):
         dist = ep.dist.name if ep.dist is not None else None
         found.append(PluginEntry(kind, ep.name, ep.value, dist))
     return sorted(found, key=lambda e: e.name)
@@ -75,7 +101,7 @@ def load(kind: str, name: str, validate: bool = True, **kwargs: Any) -> Any:
         except Exception as exc:
             raise PluginError(f"{kind} plugin '{name}' does not load: {exc}") from exc
         return _finish(kind, name, obj, validate, kwargs)
-    matches = [ep for ep in metadata.entry_points(group=group(kind)) if ep.name == name]
+    matches = [ep for ep in _entry_points(group(kind)) if ep.name == name]
     if not matches:
         known = ", ".join(names(kind)) or "none registered"
         raise PluginError(f"no {kind} plugin '{name}' (known: {known})")

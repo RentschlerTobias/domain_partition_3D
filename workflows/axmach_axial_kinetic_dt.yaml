@@ -9,7 +9,7 @@ strategy:
     params: {roles: "${dir}/roles.json", n_t: 60, n_span: 24, n_theta: 24}
 ops:
   - name: hexdp.ops.gate:GateBlockOptOp
-    params: {min_sj: 0.05, time_limit: 900, threads: "${threads}"}
+    params: {min_sj: 0.05, time_limit: 900, threads: "${threads}", max_inverted: 30}
 exporters:
   - name: hexdp.export.plugins:VtkExporter
   - name: hexdp.strategies.turbo.plugin:TurboFoamExporter

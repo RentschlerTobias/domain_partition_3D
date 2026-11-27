@@ -156,9 +156,21 @@ def camber_te_index(B, c0=0.80, c1=0.95, plateau=1e-3, rounds=2):
     return i_te
 
 
-def make_loop(layer: Layer, te_point: str | None = None) -> Loop:
+def camber_le_index(B):
+    """Leading edge point = the loop point farthest against the camber direction at the LE (the TE rule of
+    ``camber_te_index`` applied to the loop turned by 180 degrees, which swaps LE and TE)."""
+    i0 = int(np.argmax(B[:, 0]))
+    Bm = np.roll(-B, -i0, axis=0)          # point reflection keeps the orientation; starts at the old TE
+    return int((camber_te_index(Bm) + i0) % len(B))
+
+
+def make_loop(layer: Layer, te_point: str | None = None, le_point: str | None = None) -> Loop:
     B, uv = layer.blade, layer.blade_uv
     i_le = int(np.argmin(B[:, 0]))
+    if le_point == "camber":
+        # start the loop at the LE tip seen along the camber line (on a strongly staggered round LE the point of
+        # smallest mu lies on the side of the LE circle)
+        i_le = (camber_le_index(np.roll(B, -i_le, axis=0)) + i_le) % len(B)
     B, uv = np.roll(B, -i_le, axis=0), np.roll(uv, -i_le, axis=0)
     per = float(getattr(layer, "u_period", 0.0))
     if per > 0:
@@ -739,7 +751,7 @@ def build_o4_winslow(layer: Layer, cnt: Counts, *, c_le=0.08, c_te=0.92, w_curv=
 # ------------------------------------------------------------------------------------------- c5: C-grid + wake
 def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, iters=5000, n_cut=None,
              tan0=1.0, outer_uniform=1.0, X_init=None, warm_iters=400, te_d=0.0, cut="hermite",
-             wake_grading=False, te_point=None, cut_blend=0.3, outer_side="blend") -> Mesh2D:
+             wake_grading=False, te_point=None, cut_blend=0.3, outer_side="blend", le_point=None) -> Mesh2D:
     """C-grid around the blade with a wake cut from the trailing edge to the outlet: five blocks (two wake
     blocks, lower side, LE cap, upper side). The trailing edge is a block vertex with four cells around it, so a
     sharp (or blunt) trailing edge is meshed without the ~180 degree cells an O-grid needs there. One structured
@@ -758,7 +770,7 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     ``wake_grading``: the wall-normal grading (``bl_first``) fades out along the wake cut (quadratically from
     the TE to uniform at the outlet): the cut is no wall, and thin cells along a curved cut fold.
     ``te_point``: the TE block vertex, ``max_mu`` (default) or ``chord`` (see ``TE_POINT``)."""
-    loop = make_loop(layer, te_point)
+    loop = make_loop(layer, te_point, le_point)
     P = abs(layer.pitch)
     a_is_up = layer.pitch < 0
     mu_out = layer.mu_out

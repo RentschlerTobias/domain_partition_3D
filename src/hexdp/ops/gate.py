@@ -39,6 +39,8 @@ class GateBlockOptOp:
         "min_sj": ParamSpec(0.05, "gate: min scaled Jacobian of the fine cells", lower=0),
         "time_limit": ParamSpec(900.0, "block_opt time limit", unit="s", lower=0),
         "threads": ParamSpec(4, "block_opt torch threads", lower=1),
+        "max_inverted": ParamSpec(-1, "run block_opt only when at most this many fine cells are inverted (a time "
+                                  "budget for datasets: heavily tangled starts were never recovered; -1 = always)"),
         "stop_sj": ParamSpec(0.1, "block_opt stops as soon as min sJ reaches this (saves time; 0 = run to the limit)",
                              lower=0),
     }
@@ -52,8 +54,10 @@ class GateBlockOptOp:
         from hexdp.opt import block_opt
 
         ok, m, inv = fine_gate(bs, params["min_sj"])
-        rep = {"input": {"min_sj": m, "inverted": inv, "gate": ok}, "ran": not ok}
-        if not ok:
+        hopeless = params["max_inverted"] >= 0 and inv > params["max_inverted"]
+        rep = {"input": {"min_sj": m, "inverted": inv, "gate": ok}, "ran": not ok and not hopeless,
+               "skipped_inverted": bool(not ok and hopeless)}
+        if not ok and not hopeless:
             p = dict(RECOVERY, time_limit=params["time_limit"], stop_sj=params["stop_sj"])
             out, r = block_opt.run(bs, p, verbose=True, threads=params["threads"], workspace=ctx.workspace)
             r.pop("log", None)

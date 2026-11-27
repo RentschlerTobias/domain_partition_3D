@@ -82,6 +82,7 @@ class GateBlockOptOp:
             ok2, m2, inv2 = fine_gate(bs, params["min_sj"])
             rep["output"] = {"min_sj": m2, "inverted": inv2, "gate": ok2, "accepted": bool(r.get("accepted"))}
         (ctx.workspace / "gate_block_opt.json").write_text(json.dumps(rep, indent=1, default=float))
-        ctx.decide("gate_block_opt", "block_opt" if not ok else "pass",
-                   [f"input min sJ {m:.4f}, inverted {inv}"] + ([f"output {rep['output']}"] if not ok else []))
+        what = "pass" if ok else ("skipped: too many inverted cells" if hopeless else "block_opt")
+        ctx.decide("gate_block_opt", what,
+                   [f"input min sJ {m:.4f}, inverted {inv}"] + ([f"output {rep['output']}"] if "output" in rep else []))
         return bs

@@ -19,11 +19,13 @@ TOPOLOGIES = ("c5", "o4w", "o4", "h6")
 LAYOUTS = {
     # main default: TE vertex at the largest mu, Hermite wake cut (axial at the outlet)
     "main": {"c5": {}},
-    # TE vertex at the camber tip, cut leaving the TE in the TE direction and following the periodic sides, wake
-    # resolution doubled (a guide vane wake turns with the periodic sides behind it)
-    "camber": {"c5": {"te_point": "camber", "cut": "blend", "outer_uniform": 0.0, "wake_grading": True}, "n_te": 32},
-    # G3 options: periodic-relative cut, outer wake nodes at the cut's mu, graded wake
-    "periodic": {"c5": {"cut": "periodic", "outer_uniform": 0.0, "wake_grading": True}},
+    # periodic-relative wake cut, outer wake nodes at the cut's mu, graded wake, outer side nodes following the
+    # blade nodes (dev set: runner 9/20, night T2 29/34 valid vs 7/20, 25/34 with main)
+    "periodic": {"c5": {"cut": "periodic", "outer_uniform": 0.0, "wake_grading": True, "outer_side": "follow"}},
+    # TE vertex at the camber tip, cut leaving the TE in the TE direction, then following the periodic sides, wake
+    # resolution doubled (a guide vane wake turns with the periodic sides behind it), outer side nodes following
+    "camber": {"c5": {"te_point": "camber", "cut": "blend", "outer_uniform": 0.0, "wake_grading": True,
+                      "outer_side": "follow"}, "n_te": 32},
 }
 
 
@@ -56,6 +58,8 @@ class TurboPassageStrategy:
         "outer_uniform": ParamSpec(1.0, "c5: 1 = outer wake nodes uniform in mu, 0 = at the mu of the cut nodes",
                                    lower=0.0, upper=1.0),
         "wake_grading": ParamSpec(False, "c5: the blade-normal grading fades out along the wake cut"),
+        "outer_side": ParamSpec("blend", "c5: outer side nodes blend (blade mu and uniform) or follow (the mu of the "
+                                "blade nodes they face, shifted to reach the inlet corner)", choices=("blend", "follow")),
         "layouts": ParamSpec("custom", "comma list of c5 layouts tried in order until one passes the gate: custom "
                              "(the options above) or a preset of LAYOUTS"),
         "gate_sj": ParamSpec(0.05, "gate for the layout choice: min scaled Jacobian of the fine cells", lower=0),
@@ -86,7 +90,8 @@ class TurboPassageStrategy:
         for name in [x.strip() for x in str(params["layouts"]).split(",") if x.strip()]:
             if name == "custom":
                 c5 = {"te_point": params["te_point"], "cut": params["cut"], "cut_blend": params["cut_blend"],
-                      "outer_uniform": params["outer_uniform"], "wake_grading": params["wake_grading"]}
+                      "outer_uniform": params["outer_uniform"], "wake_grading": params["wake_grading"],
+                      "outer_side": params["outer_side"]}
                 n_te = params["n_te"]
             elif name in LAYOUTS:
                 c5, n_te = dict(LAYOUTS[name]["c5"]), LAYOUTS[name].get("n_te", params["n_te"])

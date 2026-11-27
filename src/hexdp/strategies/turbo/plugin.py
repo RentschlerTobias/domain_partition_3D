@@ -33,6 +33,12 @@ LAYOUTS = {
 }
 
 
+def _c5_options(value) -> dict:
+    if not value:
+        return {}
+    return dict(value) if isinstance(value, dict) else json.loads(value)
+
+
 class TurboPassageStrategy:
     """Periodic turbomachinery blade passage (hub, shroud, inlet, outlet, periodic pair, blade): blade-to-blade
     C-grid layers on surfaces of revolution stacked hub -> shroud, periodic faces conforming by construction."""
@@ -67,6 +73,8 @@ class TurboPassageStrategy:
         "layouts": ParamSpec("custom", "comma list of c5 layouts tried in order until one passes the gate: custom "
                              "(the options above) or a preset of LAYOUTS"),
         "gate_sj": ParamSpec(0.05, "gate for the layout choice: min scaled Jacobian of the fine cells", lower=0),
+        "c5": ParamSpec("", "options of the c5 layout as JSON or a dict (layout2d.build_c5), e.g. "
+                            "{\"cut\": \"periodic\", \"outer_uniform\": 0, \"wake_grading\": true}; empty: defaults"),
     }
 
     def applicable(self, geo, features):
@@ -96,6 +104,7 @@ class TurboPassageStrategy:
                 c5 = {"te_point": params["te_point"], "cut": params["cut"], "cut_blend": params["cut_blend"],
                       "outer_uniform": params["outer_uniform"], "wake_grading": params["wake_grading"],
                       "outer_side": params["outer_side"]}
+                c5.update(_c5_options(params.get("c5")))      # explicit JSON options win
                 n_te = params["n_te"]
             elif name in LAYOUTS:
                 c5, n_te = dict(LAYOUTS[name]["c5"]), LAYOUTS[name].get("n_te", params["n_te"])

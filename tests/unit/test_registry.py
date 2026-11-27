@@ -27,6 +27,7 @@ def fake_entry_points(monkeypatch):
         ]
     }
     monkeypatch.setattr(registry.metadata, "entry_points", lambda group: table.get(group, []))
+    monkeypatch.setattr(registry, "_installed", lambda: True)   # no source-tree fallback for empty groups
 
 
 def test_every_kind_has_a_group():

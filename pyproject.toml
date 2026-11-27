@@ -38,6 +38,7 @@ phi_sweep = "hexdp.strategies.phi_sweep.plugin:PhiSweepStrategy"
 composite = "hexdp.strategies.composite.plugin:CompositeStrategy"
 polycube = "hexdp.strategies.polycube.plugin:PolycubeStrategy"
 turbo_passage = "hexdp.strategies.turbo.plugin:TurboPassageStrategy"
+tistos_keepbl_blade = "hexdp.strategies.blade_ring.plugin:TistosKeepBLBladeStrategy"
 
 [project.entry-points."hexdp.ops"]
 block_collapse = "hexdp.ops.plugins:BlockCollapseOp"

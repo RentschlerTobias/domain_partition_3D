@@ -739,7 +739,7 @@ def build_o4_winslow(layer: Layer, cnt: Counts, *, c_le=0.08, c_te=0.92, w_curv=
 # ------------------------------------------------------------------------------------------- c5: C-grid + wake
 def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, iters=5000, n_cut=None,
              tan0=1.0, outer_uniform=1.0, X_init=None, warm_iters=400, te_d=0.0, cut="hermite",
-             wake_grading=False, te_point=None, cut_blend=0.3) -> Mesh2D:
+             wake_grading=False, te_point=None, cut_blend=0.3, outer_side="blend") -> Mesh2D:
     """C-grid around the blade with a wake cut from the trailing edge to the outlet: five blocks (two wake
     blocks, lower side, LE cap, upper side). The trailing edge is a block vertex with four cells around it, so a
     sharp (or blunt) trailing edge is meshed without the ~180 degree cells an O-grid needs there. One structured
@@ -829,6 +829,15 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     side = 0.5 * ((mlow - mlow[-1]) / (mlow[0] - mlow[-1]) + (mup - mup[-1]) / (mup[0] - mup[-1]))  # 1 .. 0
     side = 0.5 * side + 0.5 * np.linspace(1, 0, cnt.n_side + 1)
     m_side = side * mu_t                                                              # mu_t .. 0
+    if outer_side == "follow":
+        # the outer side nodes keep the mu of the blade nodes they face (j-lines across the passage near the TE),
+        # shifted smoothly (0 at the TE, all of it at the LE vertex) so that the side still ends at the inlet
+        # corner: a long inlet extension in front of a short (staggered) blade is taken up near the LE, not
+        # spread over the whole side (which leaves the j-lines nearly tangent to the periodic sides)
+        bm = np.minimum.accumulate(0.5 * (mlow + mup))
+        bm = bm - bm[0] + mu_t
+        x = np.linspace(0.0, 1.0, cnt.n_side + 1)
+        m_side = bm - bm[-1] * x ** 2
     low = np.r_[m_wake[:-1], m_side]
     inlet = _line(np.array([0.0, th_up(0.0) - P]), np.array([0.0, th_up(0.0)]), np.linspace(0, 1, cnt.n_le + 1))
     up = low[::-1]

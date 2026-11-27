@@ -39,6 +39,8 @@ class GateBlockOptOp:
         "min_sj": ParamSpec(0.05, "gate: min scaled Jacobian of the fine cells", lower=0),
         "time_limit": ParamSpec(900.0, "block_opt time limit", unit="s", lower=0),
         "threads": ParamSpec(4, "block_opt torch threads", lower=1),
+        "stop_sj": ParamSpec(0.1, "block_opt stops as soon as min sJ reaches this (saves time; 0 = run to the limit)",
+                             lower=0),
     }
 
     def applicable(self, bs, geo):
@@ -52,7 +54,7 @@ class GateBlockOptOp:
         ok, m, inv = fine_gate(bs, params["min_sj"])
         rep = {"input": {"min_sj": m, "inverted": inv, "gate": ok}, "ran": not ok}
         if not ok:
-            p = dict(RECOVERY, time_limit=params["time_limit"])
+            p = dict(RECOVERY, time_limit=params["time_limit"], stop_sj=params["stop_sj"])
             out, r = block_opt.run(bs, p, verbose=True, threads=params["threads"], workspace=ctx.workspace)
             r.pop("log", None)
             rep["block_opt"] = r

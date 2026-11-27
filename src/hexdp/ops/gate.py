@@ -41,6 +41,10 @@ class GateBlockOptOp:
         "threads": ParamSpec(4, "block_opt torch threads", lower=1),
         "max_inverted": ParamSpec(-1, "run block_opt only when at most this many fine cells are inverted (a time "
                                   "budget for datasets: heavily tangled starts were never recovered; -1 = always)"),
+        "use_coupled_start": ParamSpec(False, "use block_opt's coupled start (TFI re-fill with matched periodic sides) "
+                                       "when the optimised result is rejected and the start passes the gate; off: "
+                                       "the start is not checked by the Hausdorff guard (blade deviation seen: "
+                                       "1.2e-3 of the diagonal vs 7e-5 for turbo_passage)"),
         "cad_surfaces": ParamSpec(True, "give block_opt the CAD faces (triangulated) as reference surfaces"),
         "stop_sj": ParamSpec(0.1, "block_opt stops as soon as min sJ reaches this (saves time; 0 = run to the limit)",
                              lower=0),
@@ -73,7 +77,7 @@ class GateBlockOptOp:
             # block_opt's own contract: a rejected result keeps the input, or, when the periodic sides were coupled,
             # the coupled start (its TFI re-fill with both periodic sides matched). That start is used when it
             # passes the gate (flag coupled_start); a rejected optimised result is never used.
-            use_start = (not r.get("accepted") and r.get("coupled") and out is not bs
+            use_start = (params["use_coupled_start"] and not r.get("accepted") and r.get("coupled") and out is not bs
                          and fine_gate(out, params["min_sj"])[0])
             rep["coupled_start"] = bool(use_start)
             if r.get("accepted") or use_start:

@@ -117,6 +117,17 @@ def _mesh_surfaces(gmsh, mesh_size):
     gmsh.option.setNumber("Mesh.MeshSizeMin", h / 20)
     gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
     gmsh.model.mesh.generate(2)
+    if _empty_surfaces(gmsh):
+        # curvature-based sizes can leave a face unmeshed (radMer runner periodic face: "No elements in surface",
+        # 2026-11-27): mesh again with the uniform size only
+        gmsh.model.mesh.clear()
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+        gmsh.model.mesh.generate(2)
+
+
+def _empty_surfaces(gmsh) -> list[int]:
+    return [t for d, t in gmsh.model.getEntities(2)
+            if not any(len(x) for x in gmsh.model.mesh.getElements(d, t)[1])]
 
 
 def _ensure_boundary_mesh(gmsh, mesh_size):

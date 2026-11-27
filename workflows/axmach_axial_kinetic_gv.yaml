@@ -3,14 +3,16 @@
 # The sample.npz exporter (axmach_npz) lives in the W2 driver folder (PYTHONPATH), it needs the frozen keep-BL
 # export_sample code.
 # Input = an axmach passage (passage.step + roles.json, written by axmach export.write_passage / the W2 driver geom.py).
-# The c5 layouts are tried in order until one passes the gate (same topology, vertex / wake cut placement differ).
+# The c5 layouts are tried in order until one passes the gate (same topology, vertex / wake cut placement differ);
+# the guide vanes try camber first (it is the one that passes most often there; the pass rate does not depend on
+# the order, only the time).
 #   hexdp run axmach_axial_kinetic_gv.yaml --set dir=<folder with passage.step and roles.json>
 parameters: {dir: null, threads: "4"}
 name: axmach_axial_kinetic_gv
 geometry: ${dir}/passage.step
 strategy:
   - name: hexdp.strategies.turbo.plugin:TurboPassageStrategy
-    params: {roles: "${dir}/roles.json", topology: c5, layouts: "periodic,periodic16,main,camber"}
+    params: {roles: "${dir}/roles.json", topology: c5, layouts: "camber,periodic,periodic16,main"}
 ops:
   - name: hexdp.ops.gate:GateBlockOptOp
     params: {min_sj: 0.05, time_limit: 900, threads: "${threads}", max_inverted: 30}

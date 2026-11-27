@@ -42,7 +42,8 @@ import yaml
 
 KEYS = {"name", "geometry", "mesh_size", "roles", "detectors", "strategy", "params", "ops", "discretiser",
         "filler", "exporters", "reuse", "resources", "workspace", "reference", "description",
-        "parameters", "accept", "origin", "notes"}
+        "parameters", "accept", "origin", "notes",
+        "family"}   # family: dataset recipe of hexdp.datagen (sampler, geometry stage, gate, recovery); ignored here
 
 
 @dataclass
@@ -172,7 +173,7 @@ def parse(data: dict, base: Path, path: Path | None = None, overrides: dict | No
     if unknown:
         raise CaseError(f"unknown key(s) {unknown}; known: {sorted(KEYS)}")
     values = parameter_values(data.get("parameters"), overrides)
-    data = {k: v for k, v in substitute(data, values).items() if k not in ("parameters", "origin", "notes")}
+    data = {k: v for k, v in substitute(data, values).items() if k not in ("parameters", "origin", "notes", "family")}
     for k in ("name", "geometry"):
         if not data.get(k):
             raise CaseError(f"missing '{k}'")

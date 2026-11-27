@@ -16,6 +16,12 @@ from hexdp.contracts import ParamSpec, Score
 TOPOLOGIES = ("c5", "o4w", "o4", "h6")
 
 
+def _c5_options(value) -> dict:
+    if not value:
+        return {}
+    return dict(value) if isinstance(value, dict) else json.loads(value)
+
+
 class TurboPassageStrategy:
     """Periodic turbomachinery blade passage (hub, shroud, inlet, outlet, periodic pair, blade): blade-to-blade
     C-grid layers on surfaces of revolution stacked hub -> shroud, periodic faces conforming by construction."""
@@ -33,6 +39,8 @@ class TurboPassageStrategy:
         "span_first": ParamSpec(0.01, "first cell at hub and shroud, fraction of the channel height", lower=0, upper=0.5),
         "bl_first": ParamSpec(0.01, "first cell at the blade, fraction of the wall-normal grid line", lower=0, upper=0.5),
         "smooth_iters": ParamSpec(5000, "max. Winslow iterations per layer", lower=1),
+        "c5": ParamSpec("", "options of the c5 layout as JSON or a dict (layout2d.build_c5), e.g. "
+                            "{\"cut\": \"periodic\", \"outer_uniform\": 0, \"wake_grading\": true}; empty: defaults"),
     }
 
     def applicable(self, geo, features):
@@ -57,7 +65,7 @@ class TurboPassageStrategy:
                           counts=Counts(n_le=params["n_le"], n_side=params["n_side"], n_te=params["n_te"],
                                         n_r=params["n_r"]),
                           n_span=params["n_span"], span_first=params["span_first"], bl_first=params["bl_first"],
-                          smooth_iters=params["smooth_iters"])
+                          smooth_iters=params["smooth_iters"], c5=_c5_options(params.get("c5")))
         bs, info = build_passage(geo.path, params["roles"] or None, prm)
         (ctx.workspace / "turbo_passage.json").write_text(json.dumps(info, indent=1, default=float))
         ctx.decide("turbo_passage", f"{info['blocks']} blocks ({prm.topology})",

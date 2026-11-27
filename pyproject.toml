@@ -38,11 +38,13 @@ phi_sweep = "hexdp.strategies.phi_sweep.plugin:PhiSweepStrategy"
 composite = "hexdp.strategies.composite.plugin:CompositeStrategy"
 polycube = "hexdp.strategies.polycube.plugin:PolycubeStrategy"
 turbo_passage = "hexdp.strategies.turbo.plugin:TurboPassageStrategy"
+turbo_sector = "hexdp.strategies.turbo.plugin:TurboSectorStrategy"
 tistos_keepbl_blade = "hexdp.strategies.blade_ring.plugin:TistosKeepBLBladeStrategy"
 
 [project.entry-points."hexdp.ops"]
 block_collapse = "hexdp.ops.plugins:BlockCollapseOp"
 block_opt = "hexdp.opt.block_opt:BlockOptOp"
+gate_block_opt = "hexdp.ops.gate:GateBlockOptOp"
 
 [project.entry-points."hexdp.discretisers"]
 keep = "hexdp.fill.plugins:KeepDiscretiser"
@@ -56,6 +58,7 @@ vtk = "hexdp.export.plugins:VtkExporter"
 foam = "hexdp.export.plugins:FoamExporter"
 msh = "hexdp.export.plugins:MshExporter"
 dataset = "hexdp.export.dataset:DatasetExporter"
+turbo_foam = "hexdp.strategies.turbo.plugin:TurboFoamExporter"
 
 [project.entry-points."hexdp.blocks"]
 dtoo_rotor = "hexdp.blocks.rotor:DtooRotor"

@@ -22,7 +22,7 @@ family:
   geometry: {stage: canada_dt, timeout_s: 300}
   gate: {min_sj: 0.05}
   recovery:     # block_opt attempts in order, each from the pipeline structure; guard rejection = not used
-    - {label: local_edges, name: block_opt, params: {mode: local, dofs: "vertices,edges", local_dofs: edges,
+    - {label: local_edges, name: block_opt, params: {mode: local, dofs: "vertices,edges", local_dofs: edges, stop_sj: 0.1,
                                                      time_limit: 600, threads: 4}}
     - {label: lg-u5-t900, name: block_opt, params: {mode: local_then_global, tangled_start: global,
                                                     untangle_active: 0.3, improve_active: 0.3, untangle_share: 0.6,

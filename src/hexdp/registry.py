@@ -49,12 +49,20 @@ def group(kind: str) -> str:
 
 
 def _entry_points(grp: str):
-    """Installed entry points of a group; when hexdp itself is not installed (run from a source tree with
-    PYTHONPATH=<tree>/src), the hexdp groups of the tree's pyproject.toml stand in for its own entries."""
+    """Installed entry points of a group. When nothing is registered for the group and hexdp itself is not
+    installed (run from a source tree with PYTHONPATH=<tree>/src), the group of the tree's pyproject.toml stands in."""
     eps = list(metadata.entry_points(group=grp))
-    if not any(ep.dist is not None and ep.dist.name == "hexdp" for ep in eps):
-        eps += _source_tree_entry_points(grp)
+    if not eps and not _installed():
+        eps = _source_tree_entry_points(grp)
     return eps
+
+
+def _installed() -> bool:
+    try:
+        metadata.distribution("hexdp")
+        return True
+    except metadata.PackageNotFoundError:
+        return False
 
 
 def _source_tree_entry_points(grp: str):

@@ -400,6 +400,10 @@ def run_sample(wf_path, out, params: dict | None = None, params_file=None, sampl
         gt = gate(bs, min_sj)
         rep["stages"]["gate_pipeline"] = {**gt, "wall_s": round(time.time() - t, 1)}
         rep["path"] = "pipeline"
+        topo = {k: v for k, v in gt["issues"].items() if k in ("nonmanifold_face", "hanging_vertex", "sheet_counts")}
+        if topo:
+            # block_opt moves nodes but keeps the topology: these defects cannot be recovered, do not spend its time
+            raise SampleError("fail_structure", f"block topology not valid: {topo} (no recovery)")
         if not gt["pass_mesh"] and fam.get("recovery"):
             bs, gt = _recover(bs, gt, fam, min_sj, rep, out, ctx)
         # 4 checkMesh

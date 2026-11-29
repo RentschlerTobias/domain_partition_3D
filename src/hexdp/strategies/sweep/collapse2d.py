@@ -3,8 +3,11 @@ A chord = the band of blocks between two neighbouring parallel coordinate lines 
 Collapsing it = merging the two coordinate groups (both get the mean physical coordinate).
 Accepted if: parameter polygon valid, arrangement rectangular + T-junction free, block count drops, and the
 Winslow re-fit of the sections at the guard phis has 0 inverted quads and min sJ >= GUARD.
-usage: python3 collapse2d.py [guard_sJ] [h] [--dir CASE] [--out DIR] [--workers N]  -> layout_final.json
-(CASE holds sections/; default: the working directory; DIR default CASE)"""
+With --layer-slits (the C/O-layer meshers, phi_sweep): free slits whose sides each touch only one block get a
+straight vertex in their middle (layout2d.abstract slit_mid, stored in layout_final.json) and merges that would make
+a free slit degenerate again are rejected (the layer blocks would have identical corners).
+usage: python3 collapse2d.py [guard_sJ] [h] [--dir CASE] [--out DIR] [--workers N] [--layer-slits]
+       -> layout_final.json (CASE holds sections/; default: the working directory; DIR default CASE)"""
 import argparse
 import json
 import multiprocessing as mp
@@ -17,13 +20,25 @@ from hexdp.strategies.sweep.layout2d import *  # noqa: F401,F403
 # Module state used by the guard workers (fork): set by setup() before the pool starts.
 GUARD = 0.1
 H = 0.15
+LAYER_SLITS = False
+SLIT_MID = []
 secs = ml = ab = CHECK = None
 
 
-def setup(case_dir=".", guard_sj=0.1, h=0.15):
-    global GUARD, H, secs, ml, ab, CHECK
-    GUARD, H = guard_sj, h
-    secs = load_sections(f"{case_dir}/sections/sec_*.json"); ml = mean_loops(secs); ab = abstract(ml)
+def setup(case_dir=".", guard_sj=0.1, h=0.15, layer_slits=False):
+    global GUARD, H, secs, ml, ab, CHECK, LAYER_SLITS, SLIT_MID
+    GUARD, H, LAYER_SLITS = guard_sj, h, layer_slits
+    secs = load_sections(f"{case_dir}/sections/sec_*.json"); ml = mean_loops(secs)
+    SLIT_MID = []
+    ab = abstract(ml)
+    if layer_slits:                               # initial layout: free slits that need a middle vertex
+        lay = Layout(ml, ab, [])
+        if lay.valid()[0]:
+            lay.arrangement()
+            SLIT_MID = lay.degenerate_slits()
+            if SLIT_MID:
+                print(f"slit_mid: free slits {SLIT_MID} touch one block per side -> middle vertex", flush=True)
+                ab = abstract(ml, slit_mid=SLIT_MID)
     CHECK = [k for k, (phi, _) in enumerate(secs) if phi in (0.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0)]
 
 
@@ -38,6 +53,10 @@ def evaluate(merges):
         return None, str(e)
     if lay.tjunctions:
         return None, f"{lay.tjunctions} T-junctions"
+    if LAYER_SLITS:
+        bad = lay.degenerate_slits()
+        if bad:
+            return None, f"free slits {bad} touch one block per side (identical layer corners)"
     return lay, nb
 
 
@@ -81,9 +100,9 @@ def neutral_pass(merges, log):
     return merges
 
 
-def run(case_dir=".", out=None, guard_sj=0.1, h=0.15, workers=8):
+def run(case_dir=".", out=None, guard_sj=0.1, h=0.15, workers=8, layer_slits=False):
     """Greedy chord collapse of the section layout of ``case_dir``; writes layout_final.json to ``out``."""
-    setup(case_dir, guard_sj, h)
+    setup(case_dir, guard_sj, h, layer_slits)
     merges = []; log = []
     lay, nb = evaluate(merges)
     if lay is None:                                   # evaluate returns (None, reason)
@@ -119,7 +138,8 @@ def run(case_dir=".", out=None, guard_sj=0.1, h=0.15, workers=8):
         print(f"  accepted: ax {'rz'[c[0]]} {lay.U[c[1], c[0]]:.3f} ~ {lay.U[c[2], c[0]]:.3f} -> {n2} blocks", flush=True)
     merges = neutral_pass(merges, log)
     lay, nb = evaluate(merges)
-    json.dump(dict(guard=GUARD, h=H, merges=[[int(x) for x in m_] for m_ in merges], blocks=nb, log=log),
+    json.dump(dict(guard=GUARD, h=H, merges=[[int(x) for x in m_] for m_ in merges], blocks=nb, log=log,
+                   slit_mid=[int(x) for x in SLIT_MID]),
               open(f"{out or case_dir}/layout_final.json", "w"), indent=1)
     print("final", nb, "blocks")
     return dict(merges=merges, blocks=nb, log=log)
@@ -132,8 +152,9 @@ def main(argv=None):
     ap.add_argument("--dir", default=os.getcwd())
     ap.add_argument("--out", default=None)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--layer-slits", action="store_true", help="free slits get a C/O layer (see module doc)")
     a = ap.parse_args(argv)
-    run(a.dir, a.out, a.guard_sj, a.h, a.workers)
+    run(a.dir, a.out, a.guard_sj, a.h, a.workers, a.layer_slits)
 
 
 if __name__ == "__main__":

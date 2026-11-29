@@ -18,6 +18,14 @@ Method (generic, no labels / face numbers used as decisions):
      and the re-fitted section meshes (Winslow, all checked phi) have no inverted quad and min sJ >= guard.
   7. Re-fit per phi: boundary nodes by normalised arc length per segment, interior nodes by Winslow
      smoothing in the index space of the (singularity-free) parameter grid.
+
+Free slits with a C/O layer (phi_sweep): the layer blocks around a free slit are split where the adjacent outside
+block changes. If each side of the slit touches only ONE block, the two layer blocks (upper and lower side) get the
+same four corners: the block structure is non-manifold. ``Layout.degenerate_slits`` finds such slits;
+``abstract(..., slit_mid=...)`` then puts a straight vertex (v = 2, kind "slit_mid") in the middle of both sides of
+those slits: one separatrix into the fluid on each side splits the adjacent blocks, so every side touches two
+blocks and the layer gets four blocks with different corners. Mesh2D duplicates the fine node at that vertex (one
+copy per side), like the other slit-interior nodes.
 """
 import json, glob, math, itertools, collections, sys, os, time
 import numpy as np
@@ -113,12 +121,20 @@ def tangent_angles(P):
     return np.degrees(np.unwrap(np.radians(a)))
 
 
-def abstract(mloops, hyst=10.0):
+def is_free_slit(L):
+    """a loop of the mean section that is a free slit (two segments, both starting at a tip)"""
+    return len(L) == 2 and all(s["start"] == "tip" for s in L)
+
+
+def abstract(mloops, hyst=10.0, slit_mid=()):
     """split segments at virtual corners; returns per loop a list of param edges:
        dict(seg=index of the source segment, t0, t1 (fractions on it), D=direction (deg, multiple of 90),
-            vkind=kind of the start vertex, v=valence of the start vertex)"""
+            vkind=kind of the start vertex, v=valence of the start vertex)
+       slit_mid: loop indices of free slits that get a straight vertex (v = 2) in the middle of both sides"""
+    slit_mid = set(int(x) for x in slit_mid)
     res = []
-    for L in mloops:
+    for li_, L in enumerate(mloops):
+        mid = li_ in slit_mid and is_free_slit(L)
         edges = []
         A_prev = None; D = None
         for si, s in enumerate(L):
@@ -153,6 +169,11 @@ def abstract(mloops, hyst=10.0):
                     Dn = D + 90 * sgn
                     edges.append(dict(seg=si, t0=t, t1=None, D=Dn, vkind="virtual", v=int(round(2 - (Dn - D) / 90))))
                     D = Dn
+            if mid:
+                if not (edges[-1]["seg"] == si and edges[-1]["t0"] == 0.0):
+                    raise ValueError(f"slit loop {li_}: a corner inside the slit side, no slit_mid vertex possible")
+                edges[-1]["t1"] = 0.5                # straight vertex: one separatrix into the fluid on this side
+                edges.append(dict(seg=si, t0=0.5, t1=None, D=D, vkind="slit_mid", v=2))
             A_prev = A[-1]
         # closing vertex (start of the loop)
         s0 = L[0]; A0 = tangent_angles(s0["pts"])
@@ -329,6 +350,32 @@ class Layout:
         self.check_conforming()
         return len(blocks)
 
+    def degenerate_slits(self):
+        """loop indices of free slits whose every side touches only one block (needs arrangement()): their C/O
+        layer would consist of two blocks with the same corners (non-manifold)"""
+        out = []
+        E = self.edge_list()
+        for li, L in enumerate(self.mloops):
+            if li == 0 or not is_free_slit(L):
+                continue
+            side_blocks = collections.defaultdict(set)
+            for g, (a, b, D, li_, ei) in enumerate(E):
+                if li_ != li:
+                    continue
+                dx, dy = dir_vec(D)
+                seg = self.absd[li]["edges"][ei]["seg"]
+                nodes = self.seg_nodes[g]
+                for p, q in zip(nodes[:-1], nodes[1:]):
+                    if dy == 0:                       # edge along r at fixed z index; left = +z for dx > 0
+                        cell = (min(p[0], q[0]), p[1] if dx > 0 else p[1] - 1)
+                    else:                             # edge along z at fixed r index; left = -r for dy > 0
+                        cell = (p[0] - 1 if dy > 0 else p[0], min(p[1], q[1]))
+                    if cell in self.comp:
+                        side_blocks[seg].add(self.comp[cell])
+            if side_blocks and all(len(v) == 1 for v in side_blocks.values()):
+                out.append(li)
+        return out
+
     def edge_in_domain(self, p, q):
         """coarse edge p-q (unit) has a domain cell on both sides and is not a boundary edge"""
         (i0, j0), (i1, j1) = p, q
@@ -407,7 +454,8 @@ class Mesh2D:
                 continue
             fn = self.fine_path(nodes)
             dx, dy = dir_vec(D)
-            for (I, J) in fn[1:-1]:
+            inner = fn[:-1] if e["vkind"] == "slit_mid" else fn[1:-1]      # the slit_mid vertex lies inside the slit
+            for (I, J) in inner:
                 self.slit_nodes[(I, J)] = ("z", I) if dx == 0 else ("r", J)
         if extra_cuts is not None:
             self.slit_nodes.update(extra_cuts(self))

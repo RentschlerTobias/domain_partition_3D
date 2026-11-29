@@ -66,9 +66,13 @@ class CGrid:
         self.secs = load_sections(f"{sweep_dir}/sections/sec_*.json")
         self.phis = np.array([p for p, _ in self.secs])
         secs5 = [s for s in self.secs if abs(s[0] / 5 - round(s[0] / 5)) < 1e-9]
-        ml = mean_loops(secs5); ab = abstract(ml)
-        merges = [tuple(x) for x in json.load(open(f"{sweep_dir}/layout_final.json"))["merges"]]
+        final = json.load(open(f"{sweep_dir}/layout_final.json"))
+        ml = mean_loops(secs5); ab = abstract(ml, slit_mid=final.get("slit_mid", ()))
+        merges = [tuple(x) for x in final["merges"]]
         self.lay = lay = Layout(ml, ab, merges); self.nb2 = lay.arrangement()
+        bad = lay.degenerate_slits()
+        if bad:      # their layer blocks would get identical corners: refuse instead of a non-manifold structure
+            raise RuntimeError(f"free slits {bad} touch one outside block per side (layout without slit_mid)")
         self.E = E = lay.edge_list()
         self.walls = {phi: json.load(open(f"{cgrid_dir}/walls/wall_{phi:05.1f}.json"))["walls"] for phi in self.phis}
         self.wmeta = json.load(open(f"{cgrid_dir}/walls.json"))

@@ -233,7 +233,8 @@ class CGrid:
         m.is_b[list(extra_b)] = True
         m.build_stencil()
         # layer grading
-        rings = [c for c in self.chains if c["closed"]]
+        # free rings set the length scale; a domain without free rings (only an attached lip) uses its slits
+        rings = [c for c in self.chains if c["closed"]] or list(self.chains)
         k45 = int(np.argmin(abs(self.phis - 45)))
         chord = np.mean([polylen(np.vstack([self.edge_pts(g, k) for g in c["edges"][:1]]))[-1]
                          for c in rings for k in range(len(self.phis))])

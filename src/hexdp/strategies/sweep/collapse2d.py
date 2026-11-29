@@ -86,6 +86,8 @@ def run(case_dir=".", out=None, guard_sj=0.1, h=0.15, workers=8):
     setup(case_dir, guard_sj, h)
     merges = []; log = []
     lay, nb = evaluate(merges)
+    if lay is None:                                   # evaluate returns (None, reason)
+        raise SystemExit(f"collapse2d: the initial section layout is not valid: {nb}")
     print(f"initial: {nb} blocks, {len(lay.rays)} rays", flush=True)
     log.append(dict(step=0, blocks=nb, merges=[]))
     pool = mp.Pool(workers)

@@ -6,7 +6,7 @@ geometry) with an extra ``family`` section that says how a sample is made from n
     family:
       component: gv                         # name of the component (report / dataset)
       topology: c5                          # topology flag stored with every sample
-      sampler: {kind: canada, seed: 20261127}
+      sampler: {kind: canada, seed: 20261127}     # or {kind: box, reals: {...}, integers: {...}, choices: {...}}
       geometry: {stage: dtoo_passage, machine: canada, part: gv, timeout_s: 300}
       gate: {min_sj: 0.05}
       recovery: {name: block_opt, params: {...}}   # applied when the gate fails; a guard rejection = FAIL
@@ -66,7 +66,36 @@ def sample_params(fam: dict, n: int, seed: int | None = None) -> list[dict]:
         from hexdp.blocks.dtoo_passage.sampler import canada_samples
         rows, _box = canada_samples(n, seed)
         return rows
+    if s["kind"] == "box":
+        return box_samples(s, n, seed)
     raise ValueError(f"unknown sampler kind {s['kind']!r}")
+
+
+def box_samples(s: dict, n: int, seed: int) -> list[dict]:
+    """Generic parameter box (kind ``box``): one scrambled-Sobol dimension per parameter.
+
+        sampler: {kind: box, seed: 1,
+                  reals:    {name: [lower, upper], ...},       # uniform in [lower, upper]
+                  integers: {name: [lower, upper], ...},       # uniform integers, both bounds included
+                  choices:  {name: [a, b, ...], ...}}          # one of the options, equal chances
+    A row is {name: value}; the geometry stage applies it to its case (names are the case's parameter names)."""
+    from scipy.stats import qmc
+    reals, ints, choices = s.get("reals") or {}, s.get("integers") or {}, s.get("choices") or {}
+    names = list(reals) + list(ints) + list(choices)
+    if not names:
+        return [{} for _ in range(n)]
+    u = qmc.Sobol(d=len(names), scramble=True, seed=seed).random(n)
+    rows = []
+    for row in u:
+        d, k = {}, 0
+        for name, (lo, hi) in reals.items():
+            d[name] = float(lo + row[k] * (hi - lo)); k += 1
+        for name, (lo, hi) in ints.items():
+            d[name] = int(min(hi, lo + int(row[k] * (hi - lo + 1)))); k += 1
+        for name, opts in choices.items():
+            d[name] = opts[min(len(opts) - 1, int(row[k] * len(opts)))]; k += 1
+        rows.append(d)
+    return rows
 
 
 def sampler_box(fam: dict) -> dict:
@@ -74,25 +103,32 @@ def sampler_box(fam: dict) -> dict:
         from hexdp.blocks.dtoo_passage.sampler import canada_box
         labels, lo, hi, c = canada_box()
         return {k: [float(a), float(b), float(x)] for k, a, b, x in zip(labels, lo, hi, c)}
+    if fam["sampler"]["kind"] == "box":
+        s = fam["sampler"]
+        return {**{k: list(v) for k, v in (s.get("reals") or {}).items()},
+                **{k: list(v) for k, v in (s.get("integers") or {}).items()},
+                **{k: list(v) for k, v in (s.get("choices") or {}).items()}}
     return {}
 
 
 # ------------------------------------------------------------------------------------------ geometry stage
-def _dtoo_env():
+def _dtoo_env(extra_path: list | None = None):
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = DTOO_LIB + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    env["PYTHONPATH"] = ":".join([str(SRC), DTOO_SCRIPTS, DTOO_LIB])
+    env["PYTHONPATH"] = ":".join([str(SRC)] + [str(x) for x in extra_path or []] + [DTOO_SCRIPTS, DTOO_LIB])
     return env
 
 
 def geometry_stage(g: dict, params_file: Path, out: Path) -> dict:
     """Build the component geometry from the parameter file in a dtOO process with a time limit.
     Returns {rc, wall_s, status, files}. Stages: dtoo_passage (passage.brep + roles.json), canada_dt
-    (cad_blk.stp + roles.json), none (the parameter file is the geometry: the strategy builds it)."""
+    (cad_blk.stp + roles.json), axmach (walls/walls.step + walls/roles.json of an axmach case), none (the
+    parameter file is the geometry: the strategy builds it)."""
     stage = g.get("stage", "none")
     if stage == "none":
         return {"rc": 0, "wall_s": 0.0, "status": "ok", "stage": "none"}
     out.mkdir(parents=True, exist_ok=True)
+    extra: list = []
     if stage == "dtoo_passage":
         cmd = [DTOO_PYTHON, "-m", "hexdp.blocks.dtoo_passage", "--machine", g["machine"], "--part", g["part"],
                str(params_file), "--out", str(out)]
@@ -100,11 +136,19 @@ def geometry_stage(g: dict, params_file: Path, out: Path) -> dict:
     elif stage == "canada_dt":
         cmd = [DTOO_PYTHON, "-m", "hexdp.blocks.dtoo_passage.canada_dt", str(params_file), str(out)]
         need = ["cad_blk.stp", "roles.json"]
+    elif stage == "axmach":
+        # axmach (parametric axial machine kit): the case file + the sampled overrides -> walls/walls.step +
+        # walls/roles.json (+ passage.step, roles.json); the repository: HEXDP_AXMACH or geometry.repo
+        repo = Path(os.environ.get("HEXDP_AXMACH") or g.get("repo", "/opt/stack/axmach"))
+        extra.append(repo)
+        case = Path(g["case"]) if Path(g["case"]).is_absolute() else repo / g["case"]
+        cmd = [DTOO_PYTHON, "-m", "axmach.export", "hexdp_input", str(case), str(params_file), str(out)]
+        need = g.get("need", ["walls/walls.step", "walls/roles.json"])
     else:
         raise ValueError(f"unknown geometry stage {stage!r}")
     t = time.time()
     with open(out / "geometry.log", "w") as log:
-        p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=_dtoo_env(), cwd=out,
+        p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=_dtoo_env(extra), cwd=out,
                              start_new_session=True)
         try:
             rc = p.wait(timeout=float(g.get("timeout_s", 300)))

@@ -27,7 +27,23 @@ def fake_entry_points(monkeypatch):
         ]
     }
     monkeypatch.setattr(registry.metadata, "entry_points", lambda group: table.get(group, []))
-    monkeypatch.setattr(registry, "_installed", lambda: True)   # no source-tree fallback for empty groups
+    monkeypatch.setattr(registry, "_source_tree_entry_points", lambda group: [])   # only the fake table
+
+
+class _HexdpDist:
+    name = "hexdp"
+
+
+def test_source_tree_beats_a_stale_hexdp_dist_info(monkeypatch):
+    """A copied, older hexdp dist-info must not hide plugins of the source tree that runs; other packages'
+    plugins stay."""
+    stale = metadata.EntryPoint(name="old", value="x:Y", group="hexdp.strategies")
+    stale = stale._for(_HexdpDist()) if hasattr(stale, "_for") else stale
+    third = _ep("third_party", "tests.unit.plugins_fixture:DummyStrategy")
+    monkeypatch.setattr(registry.metadata, "entry_points", lambda group: [stale, third])
+    tree = [metadata.EntryPoint(name="new", value="tests.unit.plugins_fixture:DummyStrategy", group="hexdp.strategies")]
+    monkeypatch.setattr(registry, "_source_tree_entry_points", lambda group: tree)
+    assert registry.names("strategies") == ["new", "third_party"]
 
 
 def test_every_kind_has_a_group():

@@ -45,3 +45,13 @@ def test_sample_npz_layout():
     assert abs(sample_npz.signed_volume(d) - 2.0) < 1e-12          # closed, outward
     assert set(d["dir_class_count"].tolist()) == {2, 3, 6} or set(d["dir_class_count"].tolist()) <= {2, 3}
     assert str(d["topology"]) == "t" and str(d["strategy"]) == "s"
+
+
+def test_box_sampler_is_seeded_and_inside_the_box():
+    from hexdp.datagen.family import box_samples, sampler_box
+    s = {"kind": "box", "reals": {"a": [1.0, 2.0]}, "integers": {"n": [0, 3]}, "choices": {"c": ["x", "y", "z"]}}
+    rows = box_samples(s, 16, seed=7)
+    assert rows == box_samples(s, 16, seed=7)                     # same seed, same pool
+    assert all(1.0 <= r["a"] <= 2.0 and r["n"] in (0, 1, 2, 3) and r["c"] in ("x", "y", "z") for r in rows)
+    assert {r["n"] for r in rows} == {0, 1, 2, 3}                 # Sobol covers every integer in 16 draws
+    assert sampler_box({"sampler": s}) == {"a": [1.0, 2.0], "n": [0, 3], "c": ["x", "y", "z"]}

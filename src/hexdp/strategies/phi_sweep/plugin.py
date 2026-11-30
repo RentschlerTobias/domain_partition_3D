@@ -7,7 +7,8 @@ Stages (all outputs in the workspace, reused when present):
      arrangement; constructed lines axis / inlet / outlet -> domain/dom_<phi>.json
   2. thin2d: thin walls -> slits (rings: free slits; the wall between two interfaces: boundary mid-curve + attached
      lip slit) -> sections/, cgrid/walls/, cgrid/walls.json
-  3. 2D layout: greedy guarded chord collapse (collapse2d), or the merges of a family template (``template``)
+  3. 2D layout: greedy guarded chord collapse (collapse2d --layer-slits: a free slit whose sides each touch only one
+     block gets a middle vertex, else its two layer blocks share all corners), or the merges of a family template
   4. sweep3d_c: O/C layer of n_L cells around every thin wall, phi sweep, quarter butterfly on the axis, TFI fill,
      local untangling -> cgrid/sweep_tfi_blocks.vtk
 No label numbers: only roles and geometry decide. The domain must be sweepable about z with the same section
@@ -88,7 +89,7 @@ class PhiSweepStrategy:
             else:
                 run_module(ctx, "hexdp.strategies.sweep.collapse2d",
                            [params["collapse_guard"], params["collapse_h"], "--dir", ws, "--workers",
-                            params["workers"]], "collapse2d.log")
+                            params["workers"], "--layer-slits"], "collapse2d.log")
         out = ws / "cgrid" / "sweep_tfi_blocks.vtk"
         if not out.exists():
             run_module(ctx, "hexdp.strategies.cgrid.sweep3d_c",

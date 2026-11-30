@@ -23,18 +23,19 @@ def signature(ab):
     return [[(float(e["D"]) % 360, int(e["v"]), e["vkind"]) for e in L["edges"]] for L in ab]
 
 
-def abstraction(case_dir):
+def abstraction(case_dir, slit_mid=()):
     secs = load_sections(f"{case_dir}/sections/sec_*.json")
     ml = mean_loops(secs)
-    return ml, abstract(ml)
+    return ml, abstract(ml, slit_mid=slit_mid)
 
 
 def apply(case_dir, template):
     T = json.load(open(template))
-    ml, ab = abstraction(case_dir)
+    slit_mid = T.get("slit_mid", [])
+    ml, ab = abstraction(case_dir, slit_mid)
     tdir = os.path.dirname(os.path.abspath(template))
     if os.path.isdir(f"{tdir}/sections"):
-        sig_t = signature(abstraction(tdir)[1])
+        sig_t = signature(abstraction(tdir, slit_mid)[1])
         if signature(ab) != sig_t:
             raise RuntimeError("the rectilinear abstraction differs from the template's (corners / valences)")
     merges = [tuple(x) for x in T["merges"]]
@@ -48,7 +49,7 @@ def apply(case_dir, template):
     if T.get("blocks") is not None and nb != T["blocks"]:
         raise RuntimeError(f"template gives {nb} blocks here, {T['blocks']} on the template sample")
     out = dict(guard=T.get("guard"), h=T.get("h"), merges=[list(m) for m in merges], blocks=nb,
-               template=str(template), log=[])
+               template=str(template), log=[], slit_mid=list(slit_mid))
     json.dump(out, open(f"{case_dir}/layout_final.json", "w"), indent=1)
     return nb
 

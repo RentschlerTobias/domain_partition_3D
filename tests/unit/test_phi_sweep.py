@@ -146,3 +146,39 @@ def test_blunt_removes_the_knife_apex():
         cgrid2d.BLUNT = old
     assert removed > 0
     assert Q[:, 0].max() < 0.99 and Q[:, 0].min() > 0.01                 # both apexes are gone, not kept as spikes
+
+
+# ------------------------------------------------------------------ free slit (ring) layer topology
+def _ring_layout(slit_mid=()):
+    """rectangle 0 <= r <= 4, 0 <= z <= 10 with one free slit (a ring) at r = 2, z = 3 .. 7"""
+    from hexdp.strategies.sweep.layout2d import Layout, abstract
+    line = lambda a, b: np.c_[np.linspace(a[0], b[0], 60), np.linspace(a[1], b[1], 60)]  # noqa: E731
+    corners = [(0, 0), (4, 0), (4, 10), (0, 10)]
+    outer = [dict(pts=line(corners[k], corners[(k + 1) % 4]), face=k, start="cad", slit=None) for k in range(4)]
+    P = line((2.0, 3.0), (2.0, 7.0))
+    ring = [dict(pts=P, face=100, start="tip", slit=(0, 0)), dict(pts=P[::-1], face=100, start="tip", slit=(0, 1))]
+    ml = [outer, ring]
+    lay = Layout(ml, abstract(ml, slit_mid=slit_mid), [])
+    assert lay.valid()[0]
+    nb = lay.arrangement()
+    return lay, nb
+
+
+def test_free_slit_touching_one_block_per_side_is_detected_and_split():
+    from hexdp.strategies.sweep.layout2d import Mesh2D
+    lay, nb = _ring_layout()
+    assert lay.degenerate_slits() == [1]           # its C-layer would be 2 blocks with the same 4 corners
+    lay2, nb2 = _ring_layout(slit_mid=[1])
+    assert lay2.degenerate_slits() == [] and not lay2.tjunctions and nb2 > nb
+    # the slit_mid vertex is inside the slit: the fine mesh has one node copy per side there (no pinch)
+    m = Mesh2D(lay2, 0.5)
+    vid = [i for i, (li, ei) in enumerate(lay2.verts) if lay2.absd[li]["edges"][ei]["vkind"] == "slit_mid"]
+    I, J = m.oi[lay2.vij[vid[0]][0]], m.oj[lay2.vij[vid[0]][1]]
+    assert {k for k in m.keys if k[:2] == (I, J)} == {(I, J, 0), (I, J, 1)}
+    # every side of the ring now touches two blocks -> four layer blocks with different corner pairs
+    E = lay2.edge_list()
+    sides = {}
+    for g, (a, b, D, li, ei) in enumerate(E):
+        if li == 1:
+            sides.setdefault(lay2.absd[1]["edges"][ei]["seg"], []).append(g)
+    assert all(len(v) == 2 for v in sides.values())

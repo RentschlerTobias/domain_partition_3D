@@ -303,12 +303,26 @@ class SweepDetector:
                    f"max section change (Hausdorff / size) {hmax:.4f}"]
         ok = same and same_faces
         data = {"axis_point": p.tolist(), "axis_direction": a.tolist(), "phi_deg": np.degrees(phis).round(3).tolist(),
-                "angular_span_deg": ax["angular_span_deg"], "loops": [s[0] for s in sigs],
+                "angular_span_deg": ax["angular_span_deg"],
+                "start_deg": _global_start_deg(p, a, t0, span),
+                "mid_deg": _global_start_deg(p, a, t0 + span / 2, 0.0) if span < 2 * np.pi - 1e-6 else 0.0,
+                "loops": [s[0] for s in sigs],
                 "surfaces": [list(s[2]) for s in sigs], "hausdorff_rel": [float(h) for h in haus], "sweepable": ok}
         if not ok:
             return [Feature("sweep_rejected", data, confidence=0.0, reasons=reasons)]
         conf = round(1.0 / (1.0 + hmax / params["hausdorff_scale"]), 3)
         return [Feature("sweep", data, confidence=conf, reasons=reasons)]
+
+
+def _global_start_deg(p, a, t0, span):
+    """Start angle of the sector in the global x-y plane (counter-clockwise about +z), from the start t0 in the
+    local frame of to_cyl; 0 for a full revolution."""
+    if span >= 2 * np.pi - 1e-6:
+        return 0.0
+    e1, e2, e3 = frame(p, a)
+    t = t0 if e3[2] >= 0 else t0 + span           # an axis along -z turns the other way round (span 0: a ray)
+    v = np.cos(t) * e1 + np.sin(t) * e2
+    return float(np.degrees(np.arctan2(v[1], v[0])))
 
 
 def _span_start(theta, span):

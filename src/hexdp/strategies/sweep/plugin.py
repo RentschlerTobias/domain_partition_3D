@@ -52,13 +52,42 @@ def _sweep_score(geo, features, name):
     return Score(round(0.8 * sw.confidence + 0.1, 3), ["sweep test passed"] + sw.reasons)
 
 
-def prepare_sections_and_layout(geo, params, ctx):
-    """sections/ and layout_final.json in the workspace (reused when present)."""
+def sector_start(features, phi_max=90.0) -> float:
+    """Start angle (deg) of the swept sector: the mid angle of the ``sweep`` detector minus phi_max / 2 (the mid
+    angle is exact for a faceted sector, the ends are not); 0 when unknown."""
+    sw = next((f for f in features if f.kind == "sweep"), None)
+    if sw is None or "mid_deg" not in sw.data:
+        return 0.0
+    phi0 = float(sw.data["mid_deg"]) - phi_max / 2
+    phi0 = (phi0 + 180.0) % 360.0 - 180.0
+    return 0.0 if abs(phi0) < 1e-3 else phi0
+
+
+def rotate_vtk_about_z(src, dst, deg):
+    """Copy of a VTK mesh rotated by deg about the z axis (sector frame -> CAD frame)."""
+    import meshio
+    import numpy as np
+    m = meshio.read(src)
+    c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    P = np.asarray(m.points, float).copy()
+    P[:, :2] = P[:, :2] @ np.array([[c, s], [-s, c]])
+    m.points = P
+    meshio.write(dst, m, binary=True)
+    return dst
+
+
+def prepare_sections_and_layout(geo, params, ctx, phi0=0.0):
+    """sections/ and layout_final.json in the workspace (reused when present). The sections are cut at
+    phi0 + [0, phi_max] and stored in the sector frame [0, phi_max]."""
     ws = ctx.workspace
     if not (ws / "sections").is_dir() or not any((ws / "sections").glob("sec_*.json")):
         n = int(round(params["phi_max"] / params["phi_step"]))
         phis = [f"{params['phi_step'] * i:g}" for i in range(n + 1)]
-        run_module(ctx, "hexdp.strategies.sweep.section_rz", ["--brep", geo.path, *phis], "section_rz.log", occ=True)
+        if phi0:
+            ctx.decide("sweep", f"the sector starts at {phi0:.2f} deg: sections in the sector frame, result rotated back",
+                       [])
+        run_module(ctx, "hexdp.strategies.sweep.section_rz", ["--brep", geo.path, "--phi0", f"{phi0:.6f}", *phis],
+                   "section_rz.log", occ=True)
     else:
         ctx.decide("sweep", "reuse sections/", [str(ws / "sections")])
     if not (ws / "layout_final.json").exists():
@@ -83,11 +112,14 @@ class SweepStrategy:
         return _sweep_score(geo, features, self.name)
 
     def run(self, geo, features, params, ctx):
-        prepare_sections_and_layout(geo, params, ctx)
+        phi0 = sector_start(features, params["phi_max"])
+        prepare_sections_and_layout(geo, params, ctx, phi0)
         out = ctx.workspace / "sweep_tfi_blocks.vtk"
         if not out.exists():
             run_module(ctx, "hexdp.strategies.sweep.sweep3d", [params["h2d"], params["a_core"], "--dir", ctx.workspace],
                        "sweep3d.log")
+        if phi0:
+            out = rotate_vtk_about_z(out, ctx.workspace / "sweep_tfi_blocks_cad_frame.vtk", phi0)
         bs = read_blocks_vtk(out)
         bs.meta["cad"] = geo.path
         return bs
@@ -116,6 +148,9 @@ class CGridStrategy:
     def run(self, geo, features, params, ctx):
         if not params["wall_cad"]:
             raise ValueError("cgrid needs parameter wall_cad (the STEP with the thin walls)")
+        if sector_start(features, params["phi_max"]):
+            raise ValueError("cgrid needs the sector at 0..90 deg (the wall sections are not rotated yet); "
+                             f"this one starts at {sector_start(features, params['phi_max']):.1f} deg")
         prepare_sections_and_layout(geo, params, ctx)
         cg = ctx.workspace / "cgrid"
         cg.mkdir(exist_ok=True)

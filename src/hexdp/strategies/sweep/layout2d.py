@@ -98,6 +98,16 @@ def load_sections(pattern=f"{HERE}/sections/sec_*.json"):
             if np.linalg.norm(cur[0] - ref[0]) > np.linalg.norm(cur[0] - ref[-1]):
                 L = secs[k][1][li]
                 L[0]["pts"], L[1]["pts"] = L[1]["pts"], L[0]["pts"]
+    # closed loops: OCC may start a section wire at another edge -> cyclic shift to the first section's start
+    for k in range(1, len(secs)):
+        for li, L in enumerate(secs[k][1]):
+            ref = [s["face"] for s in secs[0][1][li]] if li < len(secs[0][1]) else None
+            cur = [s["face"] for s in L]
+            if ref is None or cur == ref or len(cur) != len(ref):
+                continue
+            shift = next((j for j in range(len(cur)) if cur[j:] + cur[:j] == ref), None)
+            if shift is not None:
+                secs[k][1][li] = L[shift:] + L[:shift]
     sig0 = signature(secs[0][1])
     for phi, lp in secs:
         assert signature(lp) == sig0, f"section topology differs at phi {phi}"

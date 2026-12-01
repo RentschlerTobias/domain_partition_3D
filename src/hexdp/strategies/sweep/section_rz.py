@@ -25,7 +25,15 @@ def items(sh, t):
     while e.More(): o.append(e.Current()); e.Next()
     return o
 def load():
-    s = TopoDS_Shape(); breptools.Read(s, SRC, BRep_Builder())
+    if SRC.lower().endswith((".step", ".stp")):
+        from OCC.Core.STEPControl import STEPControl_Reader
+        r = STEPControl_Reader(); r.ReadFile(SRC); r.TransferRoots(); s = r.OneShape()
+    else:
+        s = TopoDS_Shape(); breptools.Read(s, SRC, BRep_Builder())
+    if s.IsNull():
+        raise SystemExit(f"section_rz: could not read a shape from {SRC}")
+    if s.ShapeType() == TopAbs_SOLID:          # a bare solid (no compound around it, no embedded faces)
+        return s, items(s, TopAbs_FACE), []
     solid, free = None, []
     it = TopoDS_Iterator(s)
     while it.More():
@@ -33,6 +41,11 @@ def load():
         if c.ShapeType() == TopAbs_SOLID: solid = c
         else: free += items(c, TopAbs_FACE)
         it.Next()
+    if solid is None:
+        solids = items(s, TopAbs_SOLID)
+        if len(solids) != 1:
+            raise SystemExit(f"section_rz: {SRC} must hold exactly one solid (found {len(solids)})")
+        solid = solids[0]
     return solid, items(solid, TopAbs_FACE), free
 
 def sample(e, ds=0.01):
@@ -57,13 +70,16 @@ def nearest_face(p, fl, nrm=None):
         if d.Value() < best[0]: best = (d.Value(), i)
     return best[1]
 
-def section(deg, solid, sfaces, free):
-    p = math.radians(deg)
+def section(deg, solid, sfaces, free, phi0=0.0):
+    """section at deg in the sector frame; the CAD is cut at deg + phi0 (phi0 = start angle of the sector)"""
+    p = math.radians(deg + phi0)
     er = np.array([math.cos(p), math.sin(p), 0.0])
     ax = gp_Ax3(gp_Pnt(0, 0, 0), gp_Dir(-math.sin(p), math.cos(p), 0), gp_Dir(*er))
-    pl = BRepBuilderAPI_MakeFace(gp_Pln(ax), 0.0, 30.0, -20.0, 30.0).Face()
+    pl = BRepBuilderAPI_MakeFace(gp_Pln(ax), 0.0, R_MAX, Z_MIN, Z_MAX).Face()
     c = BRepAlgoAPI_Common(solid, pl); c.Build(); fcs = items(c.Shape(), TopAbs_FACE)
-    assert len(fcs) == 1, len(fcs)
+    if len(fcs) != 1:
+        raise SystemExit(f"section_rz: the half plane at phi {deg + phi0:.2f} deg cuts the solid in {len(fcs)} faces "
+                         f"(the sweep needs exactly one); is the sector [{phi0:.1f}, {phi0:.1f} + phi_max] deg?")
     fc = topods.Face(fcs[0])
     nrm = np.array([-math.sin(p), math.cos(p), 0.0])
     torz = lambda Q: np.c_[Q @ er, Q[:, 2]]
@@ -95,14 +111,22 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="r-z sections of the domain solid at the given phi (deg) -> sections/")
     ap.add_argument("phi", type=float, nargs="+")
-    ap.add_argument("--brep", default=SRC)
+    ap.add_argument("--brep", default=SRC, help="domain solid (BREP or STEP)")
+    ap.add_argument("--phi0", type=float, default=0.0, help="start angle of the sector (deg); sections are "
+                    "written in the sector frame (phi - phi0)")
     a = ap.parse_args()
     SRC = a.brep
     os.makedirs("sections", exist_ok=True)
     solid, sf, fr = load()
+    from OCC.Core.Bnd import Bnd_Box
+    from OCC.Core.BRepBndLib import brepbndlib
+    bb = Bnd_Box(); brepbndlib.Add(solid, bb); x0, y0, z0, x1, y1, z1 = bb.Get()
+    size = max(x1 - x0, y1 - y0, z1 - z0)
+    R_MAX = 1.5 * max(abs(x0), abs(x1), abs(y0), abs(y1)) + size     # half plane large enough for the solid
+    Z_MIN, Z_MAX = z0 - size, z1 + size
     for deg in a.phi:
         degc = min(max(deg, 1e-4), 90 - 1e-4)   # exactly 0/90 coincides with the symmetry planes
-        S = section(degc, solid, sf, fr); S["phi"] = deg
+        S = section(degc, solid, sf, fr, a.phi0); S["phi"] = deg
         json.dump(S, open(f"sections/sec_{deg:05.1f}.json", "w"))
         print(deg, "loops", [len(l) for l in S["loops"]], [[d["face"] for d in l] for l in S["loops"]],
               "slits", [(d["face"], len(d["pts"])) for d in S["slits"]], flush=True)

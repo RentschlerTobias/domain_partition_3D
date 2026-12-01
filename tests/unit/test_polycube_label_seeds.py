@@ -6,7 +6,8 @@ from hexdp.strategies.polycube.plugin import final_score, label_search
 
 
 def _ctx(tmp_path):
-    return SimpleNamespace(workspace=tmp_path, path=lambda p: tmp_path / p, cpu_list="", timeout_s=60)
+    return SimpleNamespace(workspace=tmp_path, path=lambda p: tmp_path / p, cpu_list="", timeout_s=60,
+                           stage_timeout=lambda: 60)
 
 
 def _bin(tmp_path):

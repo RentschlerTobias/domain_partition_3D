@@ -107,6 +107,29 @@ def section(deg, solid, sfaces, free, phi0=0.0):
             slits.append({"face": 100 + j, "pts": torz(sample(e)).tolist()})
     return {"phi": deg, "loops": loops, "slits": slits}
 
+def snap_phi0(solid, phi0, phi_max, tol=0.5):
+    """phi0 from the CAD: the angle of a planar face that contains the z axis (a sector plane) within tol deg of
+    phi0 (or of phi0 + phi_max, minus phi_max). The estimate from a faceted mesh is a little off, and a section
+    through the very end of the sector then misses the solid."""
+    best = (tol, phi0)
+    for F in items(solid, TopAbs_FACE):
+        A = BRepAdaptor_Surface(topods.Face(F))
+        if A.GetType() != GeomAbs_Plane:
+            continue
+        pl = A.Plane(); n = np.array(pl.Axis().Direction().Coord()); o = np.array(pl.Location().Coord())
+        if abs(n[2]) > 1e-6 or abs(np.dot(n, o)) > 1e-6 * (1 + np.linalg.norm(o)):
+            continue                                       # not a plane through the z axis
+        ang = math.degrees(math.atan2(-n[0], n[1]))          # the plane holds the direction (-n_y, n_x) rotated
+        for cand in (ang, ang + 180.0):
+            for target, off in ((phi0, 0.0), (phi0 + phi_max, phi_max)):
+                d = (cand - target + 180.0) % 360.0 - 180.0
+                if abs(d) < best[0]:
+                    best = (abs(d), target + d - off)
+    if best[1] != phi0:
+        print(f"phi0 {phi0:.4f} -> {best[1]:.6f} deg (sector plane of the CAD)", flush=True)
+    return best[1]
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="r-z sections of the domain solid at the given phi (deg) -> sections/")
@@ -124,8 +147,12 @@ if __name__ == "__main__":
     size = max(x1 - x0, y1 - y0, z1 - z0)
     R_MAX = 1.5 * max(abs(x0), abs(x1), abs(y0), abs(y1)) + size     # half plane large enough for the solid
     Z_MIN, Z_MAX = z0 - size, z1 + size
+    phi_max = max(a.phi)
+    if a.phi0:
+        a.phi0 = snap_phi0(solid, a.phi0, phi_max)
+    json.dump({"phi0_deg": a.phi0, "phi_max_deg": phi_max}, open("sections/frame.json", "w"))
     for deg in a.phi:
-        degc = min(max(deg, 1e-4), 90 - 1e-4)   # exactly 0/90 coincides with the symmetry planes
+        degc = min(max(deg, 1e-4), phi_max - 1e-4)   # exactly 0/phi_max coincides with the sector planes
         S = section(degc, solid, sf, fr, a.phi0); S["phi"] = deg
         json.dump(S, open(f"sections/sec_{deg:05.1f}.json", "w"))
         print(deg, "loops", [len(l) for l in S["loops"]], [[d["face"] for d in l] for l in S["loops"]],

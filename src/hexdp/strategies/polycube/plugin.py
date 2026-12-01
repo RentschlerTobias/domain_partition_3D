@@ -131,7 +131,7 @@ def _run(ctx, cmd, log, threads, libs=()):
     with open(ctx.path(log), "w") as fh:
         try:
             r = subprocess.run(full, cwd=str(ctx.workspace), stdout=fh, stderr=subprocess.STDOUT, env=env,
-                               timeout=ctx.timeout_s)
+                               timeout=ctx.stage_timeout())
         except subprocess.TimeoutExpired as exc:
             raise StageError(f"{cmd[0]}: timeout after {ctx.timeout_s} s") from exc
     if r.returncode != 0:

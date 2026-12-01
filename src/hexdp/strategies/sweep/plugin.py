@@ -119,6 +119,9 @@ class SweepStrategy:
             run_module(ctx, "hexdp.strategies.sweep.sweep3d", [params["h2d"], params["a_core"], "--dir", ctx.workspace],
                        "sweep3d.log")
         if phi0:
+            import json
+            fr = ctx.workspace / "sections" / "frame.json"
+            phi0 = json.loads(fr.read_text())["phi0_deg"] if fr.exists() else phi0   # snapped to the CAD
             out = rotate_vtk_about_z(out, ctx.workspace / "sweep_tfi_blocks_cad_frame.vtk", phi0)
         bs = read_blocks_vtk(out)
         bs.meta["cad"] = geo.path

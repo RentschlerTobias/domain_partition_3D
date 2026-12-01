@@ -84,10 +84,17 @@ class Context:
     timeout_s: float | None = None
     cpu_list: str | None = None        # taskset CPU list for subprocesses, e.g. "0-7"
     decisions: list[Decision] = field(default_factory=list)
+    started: float = field(default_factory=time.monotonic)
 
     def __post_init__(self):
         self.workspace = Path(self.workspace)
         self.workspace.mkdir(parents=True, exist_ok=True)
+
+    def stage_timeout(self) -> float | None:
+        """Time left for the next stage: timeout_s is the limit of the whole job, not of each stage."""
+        if self.timeout_s is None:
+            return None
+        return max(1.0, float(self.timeout_s) - (time.monotonic() - self.started))
 
     def path(self, *parts: str) -> Path:
         p = self.workspace.joinpath(*parts)

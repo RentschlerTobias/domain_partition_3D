@@ -44,11 +44,16 @@ def status(workspace) -> dict:
 
 
 def _alive(pid: int) -> bool:
+    """True while the process runs; a finished child its parent has not reaped yet (zombie) counts as ended."""
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rindex(")") + 2] != "Z"
+    except (OSError, IndexError):
+        return True
 
 
 def _stages(kind: str, specs) -> list[Stage]:

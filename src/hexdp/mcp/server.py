@@ -74,7 +74,7 @@ class State:
         self.data = Path(os.environ.get("HEXDP_DATA", os.getcwd())).resolve()
         self.root = Path(os.environ.get("HEXDP_MCP_ROOT", "hexdp_mcp_runs")).resolve()
         self.preset_cpus = os.environ.get("HEXDP_MCP_CPUS") or None       # optional preset, else ask per job
-        self.timeout = float(os.environ.get("HEXDP_MCP_TIMEOUT", "7200"))      # per stage, seconds
+        self.timeout = float(os.environ.get("HEXDP_MCP_TIMEOUT", "7200"))      # whole job, seconds (HEXDP_MCP_TIMEOUT)
         self.root.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault("HEXDP_DATA", str(self.data))     # ${HEXDP_DATA} in saved workflows
         self.geos: dict[str, dict] = {}       # geo_id -> {"geo", "path", "features", "detectors"}
@@ -117,7 +117,7 @@ class State:
         busy = self.running_jobs()
         if busy:
             raise RuntimeError(f"{what} refused: job {busy[0]} is still running; "
-                               "wait for it (job_status) before starting another computation")
+                               "wait for it (wait_job) or stop it (cancel_job) before starting another computation")
 
     def job_dir(self, job_id) -> Path:
         d = (self.root / job_id).resolve()
@@ -448,6 +448,17 @@ def job_status(job_id: str) -> dict:
     st["elapsed_s"] = round((st.get("end") or time.time()) - st["start"], 1) if st.get("start") else None
     return {"job_id": job_id, **_jsonable(st), "active_log": str(logs[-1].relative_to(d)) if logs else None,
             "last_line": last}
+
+
+@tool
+def cancel_job(job_id: str) -> dict:
+    """Stop a running job (run_strategy, block_op or validate_workflow) and all its stages, e.g. when it runs far
+    longer than expected or its log makes no progress. The state becomes 'cancelled'; its outputs so far stay in
+    the workspace. Frees the job slot for the next computation."""
+    from hexdp.pipeline.jobs import cancel
+
+    st = cancel(state().job_dir(job_id))
+    return {"job_id": job_id, **_jsonable(st)}
 
 
 @tool

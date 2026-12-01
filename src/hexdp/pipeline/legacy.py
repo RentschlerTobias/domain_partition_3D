@@ -44,9 +44,9 @@ def run_module(ctx: Context, module: str, args, log: str, *, cwd=None, threads: 
     with open(logp, "w") as fh:
         try:
             r = subprocess.run(cmd, cwd=str(cwd or ctx.workspace), stdout=fh, stderr=subprocess.STDOUT, env=e,
-                               timeout=ctx.timeout_s)
+                               timeout=ctx.stage_timeout())
         except subprocess.TimeoutExpired as exc:
-            raise StageError(f"{module}: timeout after {ctx.timeout_s} s (log {logp})") from exc
+            raise StageError(f"{module}: job time limit timeout_s {ctx.timeout_s} s reached (log {logp})") from exc
     if r.returncode != 0:
         tail = "".join(open(logp).readlines()[-15:])
         raise StageError(f"{module} failed with exit code {r.returncode} (log {logp}):\n{tail}")

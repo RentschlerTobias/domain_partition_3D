@@ -38,6 +38,7 @@ class RoleSource(str, Enum):
     NAME = "name"            # physical group / CAD name
     HEURISTIC = "heuristic"  # a detector inferred it
     MANUAL = "manual"        # set by the user or an agent
+    FILE = "file"            # a roles file next to the geometry (hexdp.io.roles_file)
     NONE = "none"
 
 

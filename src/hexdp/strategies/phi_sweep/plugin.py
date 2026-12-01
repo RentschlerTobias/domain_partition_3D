@@ -47,6 +47,24 @@ def roles_path(geo_path, params):
     return p if str(p) not in ("", ".") else Path(geo_path).with_name("roles.json")
 
 
+def _wall_step_hint(path) -> str:
+    """Name STEPs below the geometry's folder that come with a phi_sweep roles file (an input generator may write
+    the fluid domain and the wall faces side by side)."""
+    base = Path(path).parent
+    found = []
+    for st in sorted([*base.glob("*/*.st*p"), *base.glob("*.st*p")]):
+        rf = st.with_name("roles.json")
+        if st.resolve() == Path(path).resolve() or not rf.is_file():
+            continue
+        try:
+            d = json.load(open(rf))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(d, dict) and isinstance(d.get("faces"), list) and d["faces"] and isinstance(d["faces"][0], dict):
+            found.append(str(st.relative_to(base)))
+    return f"; a wall-face STEP with such a roles file is next to it: {', '.join(found)}" if found else ""
+
+
 class PhiSweepStrategy:
     """Closed meridional domain from wall faces + roles, thin walls as O/C-layers, 2.5D phi sweep."""
 
@@ -64,10 +82,18 @@ class PhiSweepStrategy:
         rp = roles_path(path, {})
         if not rp.exists():
             return Score(0.1, ["needs a roles file (parameter roles)"], ["roles.json with wall/far_field/interface"])
-        roles = {d["role"] for d in json.load(open(rp))["faces"]}
+        d = json.load(open(rp))
+        if not (isinstance(d, dict) and isinstance(d.get("faces"), list) and d["faces"]
+                and isinstance(d["faces"][0], dict)):
+            return Score.no(f"phi_sweep reads a STEP of wall faces with a roles file {{\"faces\": [{{index, role, "
+                            f"label}}], \"axis_dir\", \"sector_deg\"}} (roles wall / far_field / interface); "
+                            f"{rp.name} next to this geometry has another format (a fluid-domain roles file?)"
+                            + _wall_step_hint(path),
+                            missing=("wall-face STEP + phi_sweep roles file",))
+        roles = {r.get("role") for r in d["faces"]}
         if "far_field" not in roles:
             return Score.no("no face with role far_field: the meridional domain cannot be closed")
-        ax = json.load(open(rp)).get("axis_dir", [0, 0, 1])
+        ax = d.get("axis_dir", [0, 0, 1])
         if abs(abs(ax[2]) - 1) > 1e-6:
             return Score.no(f"phi_sweep sweeps about z; the roles file gives the axis {ax}")
         return Score(0.8, ["roles with far field; sweep about z over the sector of the roles file"])

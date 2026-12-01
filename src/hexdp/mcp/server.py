@@ -42,6 +42,7 @@ from hexdp.contracts import Context, describe, resolve_params
 from hexdp.core.blockstructure import invalid
 from hexdp.core.geometry import PatchRole, RoleSource
 
+WAIT_CAP_S = 900.0          # wait_job: below the client tool timeout (1800 s in Claude Code)
 GEOMETRY_SUFFIXES = {".msh", ".step", ".stp", ".iges", ".igs", ".brep", ".stl", ".vtk"}
 
 INSTRUCTIONS = """hexdp builds hexahedral block structures (domain partitions) for CFD meshes.
@@ -138,8 +139,15 @@ def tool(fn):
             return fn(*a, **kw)
         except ToolError:
             raise
-        except (PermissionError, FileNotFoundError, KeyError, ValueError, FileExistsError, RuntimeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - the agent needs the reason, not a bare "Error executing tool"
             msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            if not isinstance(exc, (PermissionError, FileNotFoundError, KeyError, ValueError, FileExistsError,
+                                    RuntimeError, LookupError)):
+                tb = exc.__traceback__
+                while tb is not None and tb.tb_next is not None:
+                    tb = tb.tb_next
+                where = f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}" if tb is not None else "?"
+                msg = f"{msg} (unexpected error in {where}; probably a hexdp bug - report it)"
             raise ToolError(f"{type(exc).__name__}: {msg}") from exc
     return server.tool()(wrapped)
 
@@ -205,7 +213,8 @@ def _jsonable(x, depth=0):
 @tool
 def list_inputs(subdir: str = "", pattern: str = "*") -> dict:
     """List geometry files, parameter files of parametric designs (params*.json, e.g. dtOO runners: strategy
-    'runner') and case YAMLs below HEXDP_DATA/subdir, recursively (max 200)."""
+    'runner') and case YAMLs below HEXDP_DATA/subdir, recursively (max 200). A geometry lists the files next to
+    it ('next_to_it'), e.g. roles.json: the face roles that open_geometry reads and the strategies use."""
     s = state()
     base = s.readable(subdir) if subdir else s.data
     import fnmatch
@@ -220,8 +229,14 @@ def list_inputs(subdir: str = "", pattern: str = "*") -> dict:
                             or (p.suffix == ".json" and p.stem.startswith("params"))):   # parametric designs
             if "charite" in str(p).lower():
                 continue
-            out.append({"path": str(p.relative_to(s.data)) if str(p).startswith(str(s.data) + os.sep) else str(p),
-                        "size_mb": round(p.stat().st_size / 1e6, 2)})
+            row = {"path": str(p.relative_to(s.data)) if str(p).startswith(str(s.data) + os.sep) else str(p),
+                   "size_mb": round(p.stat().st_size / 1e6, 2)}
+            if p.suffix.lower() in GEOMETRY_SUFFIXES:
+                side = sorted(q.name + ("/" if q.is_dir() else "") for q in p.parent.iterdir()
+                              if q != p and not q.name.startswith(".") and q.suffix.lower() not in GEOMETRY_SUFFIXES)
+                if side:
+                    row["next_to_it"] = side[:12]          # e.g. roles.json (face roles, read by open_geometry)
+            out.append(row)
             if len(out) >= 200:
                 break
     return {"root": str(base), "files": out}
@@ -229,15 +244,37 @@ def list_inputs(subdir: str = "", pattern: str = "*") -> dict:
 
 @tool
 def open_geometry(path: str, mesh_size: float | None = None) -> dict:
-    """Load a geometry (.msh, .step/.stp/.brep/.iges, .stl) -> geo_id and a summary."""
+    """Load a geometry (.msh, .step/.stp/.brep/.iges, .stl) -> geo_id and a summary. A roles.json next to a CAD
+    file names the faces (hub, shroud, blade, inlet, ...) and sets their roles (shown under 'roles_file')."""
     from hexdp.io.gmsh_model import load
+
+    from hexdp.io import roles_file
 
     s = state()
     p = s.readable(path)
     geo = load(p, mesh_size=mesh_size)
     gid = _new_id("geo")
     s.geos[gid] = {"geo": geo, "path": str(p), "features": []}
-    return {"geo_id": gid, "path": str(p), "summary": _jsonable(geo.summary())}
+    out = {"geo_id": gid, "path": str(p)}
+    rf = roles_file.default_path(p) if geo.surfaces else None
+    if rf is not None:
+        try:
+            labels = roles_file.face_labels(rf, len(geo.surfaces))
+        except ValueError as exc:
+            out["roles_file"] = {"path": str(rf), "used": False, "why": str(exc)}
+        else:
+            for tag, lab in zip(sorted(geo.surfaces), labels):
+                srf = geo.surfaces[tag]
+                srf.name = srf.name or lab
+                srf.role, srf.role_source = roles_file.patch_role(lab), RoleSource.FILE
+            by = {}
+            for tag, lab in zip(sorted(geo.surfaces), labels):
+                by.setdefault(lab, []).append(tag)
+            out["roles_file"] = {"path": str(rf), "used": True, "labels": by,
+                                 "note": "surface names and roles come from this file; strategies with a 'roles' "
+                                         "parameter use it by default"}
+    out["summary"] = _jsonable(geo.summary())
+    return out
 
 
 @tool
@@ -258,7 +295,10 @@ def inspect_geometry(geo_id: str) -> dict:
 @tool
 def set_roles(geo_id: str, roles: dict[str, str]) -> dict:
     """Set patch roles by surface tag or name: {"12": "inlet", "RU_BLADE": "wall"}. Roles: wall, inlet,
-    outlet, periodic, interface, symmetry, unknown."""
+    outlet, periodic, interface, symmetry, unknown. These generic roles are what detectors and the general
+    strategies use; strategies for a special domain (turbo_passage, turbo_sector, phi_sweep) read face labels
+    such as hub, shroud, blade, periodic_a from a roles file (default roles.json next to the CAD, see
+    open_geometry), not these roles."""
     g = state().geo(geo_id)["geo"]
     done = {}
     for key, role in roles.items():
@@ -325,8 +365,13 @@ def list_strategies(geo_id: str) -> dict:
     entry = state().geo(geo_id)
     rows = []
     for n in registry.names("strategies"):
-        st = registry.load("strategies", n)
-        sc = st.applicable(entry["geo"], entry["features"])
+        try:
+            st = registry.load("strategies", n)
+            sc = st.applicable(entry["geo"], entry["features"])
+        except Exception as exc:  # noqa: BLE001 - report it in the row, keep the other strategies
+            rows.append({"name": n, "score": 0.0, "applicable": False, "missing": [],
+                         "reasons": [f"applicability check failed: {type(exc).__name__}: {exc} (a hexdp bug)"]})
+            continue
         rows.append({"name": n, "score": sc.value, "applicable": sc.ok, "reasons": sc.reasons, "missing": sc.missing})
     rows.sort(key=lambda r: -r["score"])
     return {"features_used": [f.kind for f in entry["features"]], "strategies": rows}
@@ -395,25 +440,39 @@ def job_status(job_id: str) -> dict:
 
 @tool
 def wait_job(job_id: str, max_s: float = 600) -> dict:
-    """Wait until the job is no longer running, or at most max_s seconds (capped at 1800); returns
-    job_status. Use this instead of polling job_status in a loop."""
+    """Wait until the job is no longer running, or at most max_s seconds (capped at WAIT_CAP_S = 900, below the
+    usual MCP client tool timeout); returns job_status. Use this instead of polling job_status in a loop; call it
+    again while the state is still running."""
     from hexdp.pipeline.runner import status
 
     d = state().job_dir(job_id)
-    t_end = time.time() + min(max(float(max_s), 0.0), 1800.0)
+    t_end = time.time() + min(max(float(max_s), 0.0), WAIT_CAP_S)
     while status(d).get("state") == "running" and time.time() < t_end:
         time.sleep(min(5.0, max(t_end - time.time(), 0.0)))
     return job_status(job_id)
 
 
 @tool
-def job_log(job_id: str, log: str | None = None, tail: int = 40) -> dict:
-    """Tail of a job log (default: the most recent one); lists the available logs."""
+def job_log(job_id: str, log: str | None = None, tail: int = 40, run: int | None = None) -> dict:
+    """Tail of a job log (default: the most recent one); lists the available logs. For a validate_workflow job,
+    run=k (0-based, the order of its runs) reads the logs of that run's own workspace (the strategy's stage logs,
+    e.g. beam.log)."""
     d = state().job_dir(job_id)
-    logs = sorted((p for p in d.glob("*.log")), key=lambda p: p.stat().st_mtime)
-    pick = d / log if log else (logs[-1] if logs else d / "run.out")
+    if run is not None:
+        rows = json.loads((d / "rows.json").read_text())["rows"] if (d / "rows.json").exists() else []
+        subs = sorted(q for q in d.iterdir() if q.is_dir())
+        ws = next((Path(r["workspace"]) for i, r in enumerate(rows) if i == run and r.get("workspace")), None)
+        if ws is None or not ws.is_dir():
+            if not 0 <= run < len(subs):
+                raise KeyError(f"job {job_id} has no run {run} (runs with a workspace: {len(subs)})")
+            ws = subs[run]
+        d = ws
+    logs = sorted((p for p in d.rglob("*.log")), key=lambda p: p.stat().st_mtime)
+    fallback = d / ("report.json" if run is not None else "run.out")      # a run without stage logs: its report
+    pick = d / log if log else (logs[-1] if logs else fallback)
     text = pick.read_text(errors="replace").splitlines()[-tail:] if pick.exists() else []
-    return {"logs": [p.name for p in logs], "log": pick.name, "lines": text}
+    return {"workspace": str(d), "logs": [str(p.relative_to(d)) for p in logs],
+            "log": str(pick.relative_to(d)) if pick.is_relative_to(d) else pick.name, "lines": text}
 
 
 @tool
@@ -429,8 +488,10 @@ def job_result(job_id: str) -> dict:
     rep = json.loads(rep_file.read_text())
     if rep.get("kind") == "batch":
         return {"job_id": job_id, **_jsonable({k: rep.get(k) for k in ("state", "workflow", "runs", "accepted", "time_s")}),
-                "rows": [_jsonable({k: r.get(k) for k in ("parameters", "state", "blocks", "valid", "min_sj", "issues",
-                                                          "accept", "time_s", "error", "workspace")}) for r in rep["rows"]]}
+                "rows": [_jsonable({"run": i, **{k: r.get(k) for k in ("parameters", "state", "blocks", "valid", "min_sj",
+                                                                     "issues", "accept", "time_s", "error", "workspace")}})
+                         for i, r in enumerate(rep["rows"])],
+                "logs": "job_log(job_id, run=k) reads the stage logs of run k"}
     out = {k: rep.get(k) for k in ("state", "strategy", "scores", "timings", "blocks", "outputs", "error", "time_s")}
     if rep.get("state") == "done":
         vtk = (rep.get("outputs") or {}).get("vtk", [None])[0]
@@ -543,13 +604,15 @@ def _workflow_file(name: str) -> Path:
 
 @tool
 def save_workflow(bs_id: str, name: str, placeholders: dict[str, str] | None = None, accept: dict | None = None,
-                  notes: list[str] | None = None, overwrite: bool = False) -> dict:
+                  notes: list[str] | None = None, overwrite: bool = False, params: dict | None = None) -> dict:
     """Turn the job behind bs_id and the block_ops applied after it into a workflow file for a geometry
     family. placeholders {param: value}: every occurrence of value (e.g. the sample name 'tistos_s1_0131')
     becomes ${param}; choose a value that appears only where samples differ. accept: acceptance of each
     run, e.g. {"valid": true, "blocks": [10, 17], "min_sj": 0.02} (default {"valid": true}). notes: the
-    reasoning (the job's record_decision notes are added). Returns the file and its text; run it on other
-    samples with validate_workflow."""
+    reasoning (the job's record_decision notes are added). params: strategy parameters that replace the job's
+    values in the saved workflow (to try a change on the whole family with validate_workflow without a new job on
+    the first sample; validated values only count once validate_workflow accepts them). Returns the file and its
+    text; run it on other samples with validate_workflow."""
     from hexdp.pipeline.workflow import build_workflow, dump_workflow
 
     s = state()
@@ -570,6 +633,15 @@ def save_workflow(bs_id: str, name: str, placeholders: dict[str, str] | None = N
             raise ValueError(f"placeholder name {k!r}: letters, digits, '_' only")
         if not v or v not in yaml.safe_dump(case) + json.dumps(entry["ops"]):
             raise ValueError(f"placeholder {k}: value {v!r} does not occur in the job's case or ops")
+    if params:
+        st = case["strategy"][0]
+        _paths(registry.load("strategies", st["name"]), params)         # unknown names / bad paths fail here
+        known = registry.load("strategies", st["name"]).params
+        unknown = [k for k in params if k not in known]
+        if unknown:
+            raise ValueError(f"{st['name']} has no parameter {', '.join(unknown)} (known: {', '.join(known)})")
+        st["params"] = {**(st.get("params") or {}), **_paths(registry.load("strategies", st["name"]), params)}
+        notes = [*(notes or []), f"params changed after the job: {json.dumps(params)}"]
     job_notes = (jd / "agent_decisions.md").read_text().splitlines() if (jd / "agent_decisions.md").exists() else []
     summ = entry["bs"].summary(_geo_of(entry))
     wf = build_workflow(case, name=name, ops=entry["ops"], placeholders=placeholders, data_root=s.data, accept=accept,

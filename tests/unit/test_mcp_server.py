@@ -163,6 +163,11 @@ def test_workflow_from_a_session(data):
         assert "one block, then split_i" in wf["text"]
         again = await s.call_tool("save_workflow", {"bs_id": split, "name": "boxes"})
         assert again.is_error and "overwrite" in again.content[0].text
+        typo = await s.call_tool("save_workflow", {"bs_id": split, "name": "boxes2", "params": {"flat_tool": 1}})
+        assert typo.is_error and "no parameter flat_tool" in typo.content[0].text
+        tuned = payload(await s.call_tool("save_workflow", {"bs_id": split, "name": "boxes2",
+                                                            "params": {"flat_tol": 1e-3}}))
+        assert "flat_tol: 0.001" in tuned["text"]                       # changed without a new job
         guard = await s.call_tool("validate_workflow", {"workflow": "boxes", "runs": [{"sample": "../charite_secret"}]})
         assert guard.is_error
         v = payload(await s.call_tool("validate_workflow", {"workflow": "boxes",
@@ -170,6 +175,9 @@ def test_workflow_from_a_session(data):
         st = payload(await s.call_tool("wait_job", {"job_id": v["job_id"], "max_s": 120}))
         assert st["state"] == "done" and st["runs_done"] == 2, st
         res = payload(await s.call_tool("job_result", {"job_id": v["job_id"]}))
+        run_log = payload(await s.call_tool("job_log", {"job_id": v["job_id"], "run": 1}))
+        assert res["rows"][1]["run"] == 1 and "job_log" in res["logs"]
+        assert run_log["workspace"].endswith("boxes_sample_2") and run_log["lines"], run_log   # the run's own files
         return wf, res
 
     wf, res = asyncio.run(_session_run(data, fn))
@@ -216,3 +224,35 @@ def test_parse_cpus():
     assert compact([0, 1, 2, 5, 7, 8]) == "0-2,5,7-8"
     with pytest.raises(ValueError):
         parse_cpus(str(len(avail) + 1))
+
+
+def test_roles_file_next_to_the_cad_and_error_messages(data):
+    """open_geometry reads roles.json next to a CAD (names + generic roles), list_inputs shows it, a roles file in
+    another strategy's format does not break list_strategies, and an unknown op reaches the agent as a message."""
+    d = data / "with_roles"
+    d.mkdir(exist_ok=True)
+    (d / "box.step").write_bytes((data / "box.step").read_bytes())
+    (d / "roles.json").write_text(json.dumps({"face_roles": ["hub", "shroud", "inlet", "outlet", "periodic_a",
+                                                             "periodic_b"]}))
+
+    async def fn(s):
+        files = payload(await s.call_tool("list_inputs", {"subdir": "with_roles"}))["files"]
+        g = payload(await s.call_tool("open_geometry", {"path": "with_roles/box.step"}))
+        await s.call_tool("detect_features", {"geo_id": g["geo_id"]})
+        strat = payload(await s.call_tool("list_strategies", {"geo_id": g["geo_id"]}))["strategies"]
+        job = payload(await s.call_tool("run_strategy", {"geo_id": g["geo_id"], "strategy": P + "BoxStrategy",
+                                                         "params": {"ref_file": "box.step"},
+                                                         "detectors": [P + "BBoxDetector"]}))
+        payload(await s.call_tool("wait_job", {"job_id": job["job_id"], "max_s": 60}))
+        res = payload(await s.call_tool("job_result", {"job_id": job["job_id"]}))
+        bad = await s.call_tool("block_op", {"bs_id": res["bs_id"], "op": "no_such_op"})
+        return files, g, strat, bad
+
+    files, g, strat, bad = asyncio.run(_session_run(data, fn))
+    assert files[0]["next_to_it"] == ["roles.json"]
+    assert g["roles_file"]["used"] and g["roles_file"]["labels"]["hub"] == [1]
+    assert g["summary"]["roles"]["periodic"] == [5, 6] and g["summary"]["roles"]["wall"] == [1, 2]
+    names = {r["name"]: r for r in strat}
+    assert "phi_sweep" in names and not any("applicability check failed" in r for r in names["phi_sweep"]["reasons"])
+    assert names["turbo_sector"]["applicable"]                      # the six sector labels are there
+    assert bad.is_error and "no_such_op" in bad.content[0].text and "known" in bad.content[0].text

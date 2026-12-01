@@ -119,10 +119,9 @@ def read_roles(path, faces) -> dict[str, list[int]]:
     d = json.loads(Path(path).read_text())
     if isinstance(d, dict) and "flow_roles" in d:       # axmach: face roles with interface -> inlet / outlet
         d = d["flow_roles"]
-    elif isinstance(d, dict) and "face_roles" in d:     # hexdp dtoo_passage stage: roles in face order
-        d = d["face_roles"]
-    elif isinstance(d, dict) and "faces" in d:
-        d = d["faces"]
+    elif isinstance(d, dict) and ("face_roles" in d or "faces" in d):   # labels in face order (hexdp.io.roles_file)
+        from hexdp.io.roles_file import face_labels
+        d = face_labels(path)
     out: dict[str, list[int]] = {r: [] for r in ROLES}
     if isinstance(d, list):
         if len(d) != len(faces):

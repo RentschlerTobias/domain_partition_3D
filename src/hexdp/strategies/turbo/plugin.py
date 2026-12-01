@@ -45,7 +45,8 @@ class TurboPassageStrategy:
 
     name = "turbo_passage"
     params = {
-        "roles": ParamSpec("", "roles file (list of roles in face order, or {role: [faces]}); empty: found from "
+        "roles": ParamSpec("", "roles file labelling hub, shroud, inlet, outlet, periodic_a, periodic_b, blade "
+                               "(formats: hexdp.io.roles_file); empty: roles.json next to the CAD, else found from "
                                "the face graph and the periodic rotation", kind="path"),
         "topology": ParamSpec("c5", "blade-to-blade layout", choices=TOPOLOGIES),
         "n_le": ParamSpec(20, "cells around the leading edge cap (= inlet)", lower=2),
@@ -95,6 +96,7 @@ class TurboPassageStrategy:
         """Build with the first layout of ``layouts`` that passes the gate (0 inverted fine cells, min sJ >=
         ``gate_sj``); when none passes, the best one (fewest inverted cells, then highest min sJ) is returned and
         the workflow's recovery op (gate_block_opt) takes over. Every layout has the same 5-block topology."""
+        from hexdp.io import roles_file
         from hexdp.strategies.turbo.build import TurboParams, build_passage, fine_quality
         from hexdp.strategies.turbo.layout2d import Counts
 
@@ -116,7 +118,7 @@ class TurboPassageStrategy:
                               n_span=params["n_span"], span_first=params["span_first"], bl_first=params["bl_first"],
                               smooth_iters=params["smooth_iters"], c5=c5)
             try:
-                bs, info = build_passage(geo.path, params["roles"] or None, prm)
+                bs, info = build_passage(geo.path, roles_file.resolve(geo.path, params["roles"]), prm)
             except Exception as exc:  # noqa: BLE001 - a layout that fails to build is skipped
                 tries.append({"layout": name, "error": f"{type(exc).__name__}: {exc}"})
                 continue
@@ -146,7 +148,8 @@ class TurboSectorStrategy:
 
     name = "turbo_sector"
     params = {
-        "roles": ParamSpec("", "roles file (hub, shroud, inlet, outlet, periodic_a, periodic_b)", kind="path"),
+        "roles": ParamSpec("", "roles file labelling the faces hub, shroud, inlet, outlet, periodic_a, periodic_b "
+                               "(formats: hexdp.io.roles_file); empty: roles.json next to the CAD", kind="path"),
         "n_t": ParamSpec(60, "cells inlet -> outlet", lower=2),
         "n_span": ParamSpec(24, "cells hub -> shroud", lower=2),
         "n_theta": ParamSpec(24, "cells over the sector angle", lower=2),
@@ -159,12 +162,40 @@ class TurboSectorStrategy:
 
         if geo.source is not Source.CAD or not geo.path:
             return Score.no("needs the sector as CAD (BREP/STEP)", missing=("cad",))
-        return Score(0.5, ["periodic sector of revolution without blades (roles file required)"])
+        from hexdp.io import roles_file
+        from hexdp.strategies.turbo.sector import ROLES as SECTOR_ROLES
+
+        rf = roles_file.default_path(geo.path)
+        if rf is None:
+            return Score(0.3, ["bladeless periodic sector of revolution: needs the face labels hub, shroud, inlet, "
+                               "outlet, periodic_a, periodic_b (parameter roles; no roles.json next to the CAD)"],
+                         ["roles file"])
+        try:
+            labels = set(roles_file.face_labels(rf, len(geo.surfaces) or None))
+        except ValueError as exc:
+            return Score(0.2, [f"roles file {rf.name}: {exc}"], ["roles file"])
+        if "blade" in labels:
+            return Score.no(f"{rf.name} labels a blade face: a blade passage, use turbo_passage")
+        lack = [r for r in SECTOR_ROLES if r not in labels]
+        if lack:
+            return Score.no(f"{rf.name} has no face labelled {', '.join(lack)}: not a bladeless sector between "
+                            f"hub, shroud, inlet, outlet and a periodic pair (labels: {', '.join(sorted(labels))})")
+        extra = sorted(labels - set(SECTOR_ROLES))
+        if extra:
+            return Score.no(f"{rf.name} has faces besides the six sector roles ({', '.join(extra)}): the domain is "
+                            "more than one channel of revolution")
+        return Score(0.9, [f"bladeless periodic sector of revolution, roles from {rf.name}: one block, periodic faces "
+                           "conforming by construction"])
 
     def run(self, geo, features, params, ctx):
+        from hexdp.io import roles_file
         from hexdp.strategies.turbo.sector import build_sector
 
-        bs, info = build_sector(geo.path, params["roles"], n_t=params["n_t"], n_span=params["n_span"],
+        rf = roles_file.resolve(geo.path, params["roles"])
+        if rf is None:
+            raise ValueError("turbo_sector needs a roles file (parameter roles, or roles.json next to the CAD) "
+                             "labelling the faces hub, shroud, inlet, outlet, periodic_a, periodic_b")
+        bs, info = build_sector(geo.path, rf, n_t=params["n_t"], n_span=params["n_span"],
                                 n_theta=params["n_theta"], span_first=params["span_first"])
         (ctx.workspace / "turbo_sector.json").write_text(json.dumps(info, indent=1, default=float))
         ctx.decide("turbo_sector", "1 block", [f"pitch {info['pitch_deg']:.4f} deg", *info["notes"]])

@@ -209,6 +209,37 @@ class OccCAD:
     def project_edge(self, e: int, Q) -> np.ndarray:
         return self.curve_points(e, self.curve_param(e, Q))
 
+    def half_plane_section(self, deg: float, n: int = 200) -> dict:
+        """Section with the half plane through the z axis at angle deg (from +x toward +y): {face id: [(r, z)
+        polyline, ...]} - the meridional curves of every face this half plane cuts."""
+        import math
+        from OCC.Core.BRepAdaptor import BRepAdaptor_Curve
+        from OCC.Core.BRepAlgoAPI import BRepAlgoAPI_Section
+        from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+        from OCC.Core.TopAbs import TopAbs_EDGE
+        from OCC.Core.TopExp import TopExp_Explorer
+        from OCC.Core.TopoDS import topods
+        from OCC.Core.gp import gp_Ax3, gp_Dir, gp_Pln, gp_Pnt
+        p = math.radians(deg)
+        er = np.array([math.cos(p), math.sin(p), 0.0])
+        lo, hi = self.bbox()
+        size = float(np.max(hi - lo))
+        rmax = float(np.max(np.abs(np.r_[lo[:2], hi[:2]]))) * 1.5 + size
+        ax = gp_Ax3(gp_Pnt(0, 0, 0), gp_Dir(-math.sin(p), math.cos(p), 0), gp_Dir(*er))
+        plane = BRepBuilderAPI_MakeFace(gp_Pln(ax), 0.0, rmax, float(lo[2]) - size, float(hi[2]) + size).Face()
+        out = {}
+        for fi, F in enumerate(self.faces):
+            sec = BRepAlgoAPI_Section(F, plane)
+            sec.Build()
+            ex = TopExp_Explorer(sec.Shape(), TopAbs_EDGE)
+            while ex.More():
+                c = BRepAdaptor_Curve(topods.Edge(ex.Current()))
+                t = np.linspace(c.FirstParameter(), c.LastParameter(), n)
+                P = np.array([c.Value(x).Coord() for x in t])
+                out.setdefault(fi, []).append(np.c_[P @ er, P[:, 2]])
+                ex.Next()
+        return out
+
     def inside(self, Q, tol: float = 1e-7) -> np.ndarray:
         """True where a point is inside the solid (on the boundary counts as inside)"""
         from OCC.Core.BRepClass3d import BRepClass3d_SolidClassifier

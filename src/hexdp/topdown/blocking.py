@@ -40,6 +40,7 @@ class Blocking:
     X: list = field(default_factory=list)                 # vertex positions [[x, y, z], ...]
     blocks: list = field(default_factory=list)            # [[v0..v7], ...] VTK order
     vassoc: dict = field(default_factory=dict)            # vertex -> ("point"|"curve"|"surface", CAD id)
+    vfaces: dict = field(default_factory=dict)            # vertex -> set of CAD faces it was placed on
     eassoc: dict = field(default_factory=dict)            # edge key -> ("curve"|"surface", CAD id)
     fassoc: dict = field(default_factory=dict)            # face key -> CAD surface id
     cells: dict = field(default_factory=dict)             # edge key -> cell count (one value per sheet)
@@ -144,6 +145,7 @@ class Blocking:
         self.blocks = [[m[v] for v in c8] for c8 in self.blocks]
         re = lambda k: frozenset(m[v] for v in k)
         self.vassoc = {m[v]: a for v, a in self.vassoc.items() if v in m}
+        self.vfaces = {m[v]: f for v, f in self.vfaces.items() if v in m}
         self.eassoc = {re(k): a for k, a in self.eassoc.items() if k <= m.keys()}
         self.fassoc = {re(k): a for k, a in self.fassoc.items() if k <= m.keys()}
         self.cells = {re(k): n for k, n in self.cells.items() if k <= m.keys()}
@@ -154,6 +156,7 @@ class Blocking:
         key = lambda k: sorted(int(v) for v in k)
         return {"X": [list(map(float, p)) for p in self.X], "blocks": [list(map(int, c)) for c in self.blocks],
                 "vassoc": {str(v): list(a) for v, a in self.vassoc.items()},
+                "vfaces": {str(v): sorted(int(x) for x in f) for v, f in self.vfaces.items()},
                 "eassoc": [[key(k), list(a)] for k, a in self.eassoc.items()],
                 "fassoc": [[key(k), a] for k, a in self.fassoc.items()],
                 "cells": [[key(k), int(n)] for k, n in self.cells.items()],
@@ -164,6 +167,7 @@ class Blocking:
         fs = lambda k: frozenset(int(v) for v in k)
         return cls(X=[list(p) for p in d["X"]], blocks=[list(c) for c in d["blocks"]],
                    vassoc={int(v): tuple(a) for v, a in d.get("vassoc", {}).items()},
+                   vfaces={int(v): set(f) for v, f in d.get("vfaces", {}).items()},
                    eassoc={fs(k): tuple(a) for k, a in d.get("eassoc", [])},
                    fassoc={fs(k): a for k, a in d.get("fassoc", [])},
                    cells={fs(k): int(n) for k, n in d.get("cells", [])},
@@ -204,14 +208,15 @@ def init_box(lo, hi) -> Blocking:
     return bl
 
 
-def split(bl: Blocking, edge, t: float | None = None, at=None, coord: int | None = None) -> list[int]:
+def split(bl: Blocking, edge, t: float | None = None, at=None, coord: int | None = None,
+          same_fraction: bool = False) -> list[int]:
     """Cut the sheet through ``edge`` into two: every block of the sheet becomes two blocks.
 
     Where each edge of the sheet is cut:
       t      the same fraction along every edge, measured from the start of the picked edge (sorted vertex ids)
       at     a point: on every edge, where coordinate ``coord`` (0 = x, 1 = y, 2 = z; default = the coordinate
              that changes most along the picked edge) reaches the value of ``at``. Edges that do not reach it
-             are cut at the fraction of the picked edge.
+             are cut at the fraction of the picked edge; same_fraction=True cuts every edge at that fraction.
     Cell counts of the sheet are split in proportion (each half at least 1). New vertices inherit the edge's
     CAD association. Returns the new vertex ids."""
     edge = frozenset(edge)
@@ -235,7 +240,7 @@ def split(bl: Blocking, edge, t: float | None = None, at=None, coord: int | None
     for k, (s, e) in sh["edges"].items():
         A, B = bl.pos(s), bl.pos(e)
         tk = t_pick
-        if at is not None and abs(B[c] - A[c]) > 1e-12:
+        if at is not None and not same_fraction and abs(B[c] - A[c]) > 1e-12:
             tc = (at[c] - A[c]) / (B[c] - A[c])
             if 0.0 < tc < 1.0:
                 tk = float(tc)
@@ -279,16 +284,18 @@ def split(bl: Blocking, edge, t: float | None = None, at=None, coord: int | None
         if any(all(v in k for v in (s, e)) for (s, e) in sh["edges"].values()):
             del bl.fassoc[k]
     bl.blocks = new_blocks
-    bl._record("split", edge=sorted(edge), t=t, at=at, coord=coord)
+    bl._record("split", edge=sorted(edge), t=t, at=at, coord=coord, same_fraction=same_fraction)
     return list(mid.values())
 
 
-def delete(bl: Blocking, blocks) -> None:
-    """Remove blocks (e.g. the ones inside a solid body). Unused vertices are dropped (ids change)."""
+def delete(bl: Blocking, blocks) -> dict:
+    """Remove blocks (e.g. the ones inside a solid body). Unused vertices are dropped (ids change); returns the
+    old -> new vertex id map."""
     drop = set(int(b) for b in blocks)
     bl.blocks = [c8 for b, c8 in enumerate(bl.blocks) if b not in drop]
-    bl.compact()
+    m = bl.compact()
     bl._record("delete", blocks=sorted(drop))
+    return m
 
 
 def ogrid(bl: Blocking, blocks, open_faces=(), offset: float = 0.3) -> list[int]:
@@ -442,3 +449,20 @@ def edge_along(bl: Blocking, p, direction) -> frozenset:
     if key is None:
         raise ValueError("edge_along: no block edge in that direction")
     return key
+
+
+def move(bl: Blocking, v: int, p) -> None:
+    """Move vertex v to point p (keeps its association; fill / relax project it onto its CAD entity)."""
+    bl.X[int(v)] = [float(c) for c in p]
+    bl._record("move", v=int(v), p=p)
+
+
+def move_many(bl: Blocking, targets: dict, faces: dict | None = None) -> None:
+    """Move several vertices {v: p} in one logged step. faces {v: set of CAD face ids}: the CAD faces each point
+    was taken from (its classification; associate() derives edges and faces from it)."""
+    for v, p in targets.items():
+        bl.X[int(v)] = [float(c) for c in p]
+    for v, f in (faces or {}).items():
+        bl.vfaces[int(v)] = set(int(x) for x in f)
+    bl._record("move_many", targets={int(v): _plain(p) for v, p in targets.items()},
+               faces={int(v): sorted(int(x) for x in f) for v, f in (faces or {}).items()})

@@ -1,0 +1,495 @@
+"""Top-down recipe for a ring diffuser sector (axmach diffuser_rings): a quarter domain about the z axis with a hub
+(front and rear nose), a cut-out machine region between two interface planes, a thin duct wall and 0..n rings.
+
+Ops used (all general): init_box -> ogrid (butterfly about the axis: open at the symmetry and end planes)
+-> split (z levels, radial rows) -> move (vertices onto the key points of the meridional sections at 0, 45 and
+90 deg) -> delete (the solid parts) -> associate -> fill.
+
+Meridional layout (z levels x radial rows), from the CAD and the roles file:
+  levels  inlet, nose tip, interface 1, interface 2, then sorted: ring leading / trailing edges, the duct trailing
+          edge (with the rear hub nose), outlet
+  rows    core (butterfly), hub, duct inner, duct outer, inner + outer side of every ring, farfield
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+from hexdp.topdown.blocking import delete, edge_along, faces_on_plane, init_box, move_many, ogrid, split
+
+CORE = 0.25          # butterfly core half width, relative to the hub radius ... set from the hub below
+
+
+# ---------------------------------------------------------------------------------------------- geometry
+def _poly_at_z(P, z):
+    """points of a (r, z) polyline where it reaches z (linear), [] if never"""
+    out = []
+    for a, b in zip(P[:-1], P[1:]):
+        if np.isnan(a).any() or np.isnan(b).any():
+            continue
+        if (a[1] - z) * (b[1] - z) <= 0 and abs(b[1] - a[1]) > 1e-12:
+            t = (z - a[1]) / (b[1] - a[1])
+            out.append(a + t * (b - a))
+    return out
+
+
+def _poly_at_r(P, r):
+    out = []
+    for a, b in zip(P[:-1], P[1:]):
+        if np.isnan(a).any() or np.isnan(b).any():
+            continue
+        if (a[0] - r) * (b[0] - r) <= 0 and abs(b[0] - a[0]) > 1e-12:
+            t = (r - a[0]) / (b[0] - a[0])
+            out.append(a + t * (b - a))
+    return out
+
+
+def _cat(polys):
+    return np.vstack(polys) if polys else np.zeros((0, 2))
+
+
+def _chain(polys, tol=1e-6):
+    """join the polylines of one face into one where their ends meet; separate pieces stay apart by a NaN row"""
+    polys = [np.asarray(p, float) for p in polys]
+    out = [polys.pop(0)]
+    while polys:
+        for k, p in enumerate(polys):
+            a, b = out[-1][0], out[-1][-1]
+            if np.linalg.norm(b - p[0]) < tol: out[-1] = np.vstack([out[-1], p[1:]]); break
+            if np.linalg.norm(b - p[-1]) < tol: out[-1] = np.vstack([out[-1], p[::-1][1:]]); break
+            if np.linalg.norm(a - p[-1]) < tol: out[-1] = np.vstack([p, out[-1][1:]]); break
+            if np.linalg.norm(a - p[0]) < tol: out[-1] = np.vstack([p[::-1], out[-1][1:]]); break
+        else:
+            out.append(polys.pop(0)); continue
+        polys.pop(k)
+    if len(out) == 1:
+        return out[0]
+    return np.vstack([np.vstack([o, [[np.nan, np.nan]]]) for o in out])[:-1]
+
+
+def _common_point(A, B, tol=1e-4):
+    """end point shared by polylines A and B (the corner of two faces)"""
+    best = None
+    for p in (A[0], A[-1]):
+        for q in (B[0], B[-1]):
+            d = np.linalg.norm(p - q)
+            if best is None or d < best[0]:
+                best = (d, 0.5 * (p + q))
+    return best[1]
+
+
+class Section:
+    """the meridional curves of one half-plane section, grouped by role"""
+
+    def __init__(self, cad, roles, deg):
+        self.deg = deg
+        S = cad.half_plane_section(deg)
+        sym = set(roles.get("symmetry_a", [])) | set(roles.get("symmetry_b", []))
+        self.parts = {f: L for f, L in S.items() if f not in sym}          # separate polylines per face
+        self.S = {f: _chain(L) for f, L in self.parts.items()}
+        self.roles = roles
+
+    def faces(self, role):
+        return [f for f in self.roles.get(role, []) if f in self.S]
+
+    def curve(self, f):
+        return self.S[f]
+
+
+def _ring_groups(cad, roles):
+    """rings as {le, te, inner, outer} face ids (faces of one ring are connected by CAD edges)"""
+    ring = list(roles.get("ring", []))
+    adj = {f: set() for f in ring}
+    for fs in cad.edge_faces:
+        fs = [f for f in fs if f in adj]
+        for a in fs:
+            adj[a] |= set(fs) - {a}
+    groups, seen = [], set()
+    for f in ring:
+        if f in seen:
+            continue
+        g, todo = set(), [f]
+        while todo:
+            x = todo.pop()
+            if x in g:
+                continue
+            g.add(x); todo += list(adj[x])
+        seen |= g
+        groups.append(sorted(g))
+    P, I = cad.face_samples()
+    out = []
+    for g in groups:
+        c = {f: P[I == f].mean(0) for f in g}
+        zc = {f: c[f][2] for f in g}
+        rc = {f: float(np.hypot(*c[f][:2])) for f in g}
+        le, te = min(g, key=zc.get), max(g, key=zc.get)
+        sides = [f for f in g if f not in (le, te)]
+        inner, outer = sorted(sides, key=rc.get)
+        out.append({"le": le, "te": te, "inner": inner, "outer": outer, "r": float(np.mean(list(rc.values())))})
+    return sorted(out, key=lambda d: d["r"])
+
+
+# ---------------------------------------------------------------------------------------------- layout
+def layout(cad, roles, deg, rings, core):
+    """Anchors of the section at deg: ({(level, row): (r, z)}, {(level, row): CAD faces of the anchor}, levels,
+    rows, reference z per level)"""
+    sec = Section(cad, roles, deg)
+    C = sec.curve
+    hub = sorted(sec.faces("hub"), key=lambda f: np.nanmean(C(f)[:, 1]))            # front nose, hub, rear nose
+    nose_f, hub_mid, nose_r = hub[0], hub[1], hub[-1]
+    if1, if2 = sorted(sec.faces("interface"), key=lambda f: np.nanmean(C(f)[:, 1]))
+    duct = sec.faces("duct")
+    shroud = sec.faces("shroud")[0]
+    ff = sec.faces("farfield")[0]
+    inlet, outlet = sec.faces("inlet")[0], sec.faces("outlet")[0]
+    z_in, z_out = float(np.nanmean(C(inlet)[:, 1])), float(np.nanmean(C(outlet)[:, 1]))
+
+    def pt_r(f, r):
+        q = _poly_at_r(C(f), r)
+        return (q[0], {f}) if q else None
+
+    def pt_z(fs, z):
+        for f in fs:
+            q = _poly_at_z(C(f), z)
+            if q:
+                return (q[0], {f})
+        for f in fs:                                # z at an end of the curve (round-off): that end point
+            P = C(f)[~np.isnan(C(f)[:, 0])]
+            k = int(np.argmin(np.abs(P[:, 1] - z)))
+            if abs(P[k, 1] - z) < 1e-6 * (1.0 + abs(z)):
+                return (P[k], {f})
+        return None
+
+    def corner(fa, fbs):
+        """the corner of face fa with the nearest of the faces fbs"""
+        best = None
+        for fb in fbs:
+            for p in (C(fa)[0], C(fa)[-1]):
+                for q in (C(fb)[0], C(fb)[-1]):
+                    d = np.linalg.norm(p - q)
+                    if best is None or d < best[0]:
+                        best = (d, 0.5 * (p + q), {fa, fb})
+        return (best[1], best[2])
+
+    te_face = max(duct, key=lambda f: np.nanmax(C(f)[:, 1]))          # duct trailing edge face
+    outer_duct = [f for f in duct if f != te_face]
+    te_in = corner(te_face, [shroud])
+    te_out = corner(te_face, outer_duct)
+    if1_lo = corner(if1, [nose_f])
+    if1_hi = corner(if1, duct)
+    if2_lo = corner(if2, [hub_mid])
+    if2_hi = corner(if2, [shroud])
+    # outer duct corner at the interface planes: where an outer duct face starts / ends on that plane
+    def duct_corner(z):
+        best = None
+        for f in duct:
+            for p in (C(f)[0], C(f)[-1]):
+                if abs(p[1] - z) < 1e-6 and (best is None or p[0] > best[0][0]):
+                    best = (p, {f})
+        others = [g for g in duct if g not in best[1] and any(np.linalg.norm(best[0] - q) < 1e-6 for q in (C(g)[0], C(g)[-1]))]
+        return (best[0], best[1] | set(others))
+    duct_out_if1 = duct_corner(if1_hi[0][1])
+    duct_out_if2 = duct_corner(if2_hi[0][1])
+    r_hub = float(if1_lo[0][0])
+    c = core * r_hub / max(math.cos(math.radians(deg)), math.sin(math.radians(deg)))   # core square boundary
+
+    events = [("te", float(te_out[0][1]))]
+    for k, g in enumerate(rings):
+        events += [(f"le{k}", float(np.nanmean(C(g["le"])[:, 1]))), (f"tr{k}", float(np.nanmean(C(g["te"])[:, 1])))]
+    events.sort(key=lambda e: e[1])
+    levels = ["inlet", "tip", "if1", "if2"] + [e[0] for e in events] + ["outlet"]
+    rows = ["core", "hub", "din", "dout"] + [f"{s}{k}" for k in range(len(rings)) for s in ("rin", "rout")] + ["ff"]
+    L = {n: i for i, n in enumerate(levels)}
+    R = {n: j for j, n in enumerate(rows)}
+    A = {}
+    A[L["tip"], R["core"]] = pt_r(nose_f, c)
+    A[L["tip"], R["hub"]] = pt_r(nose_f, 0.6 * r_hub)
+    A[L["if1"], R["hub"]] = if1_lo
+    A[L["if1"], R["din"]] = if1_hi
+    A[L["if1"], R["dout"]] = duct_out_if1
+    A[L["if2"], R["hub"]] = if2_lo
+    A[L["if2"], R["din"]] = if2_hi
+    A[L["if2"], R["dout"]] = duct_out_if2
+    A[L["te"], R["core"]] = pt_r(nose_r, c)
+    A[L["te"], R["hub"]] = pt_r(nose_r, 0.6 * r_hub)
+    z_te = float(te_out[0][1])
+    z_nose_end = float(np.nanmax(C(nose_r)[:, 1]))
+    before = [z for n, z in events if n != "te" and z < z_te and z > float(np.nanmin(C(nose_r)[:, 1]))]
+    if before:                                  # a level ends on the rear nose: the TE level goes behind it
+        q = pt_z([nose_r], 0.5 * (max(before) + z_nose_end))
+        if q is not None:
+            A[L["te"], R["hub"]] = q
+    A[L["te"], R["din"]] = te_in
+    A[L["te"], R["dout"]] = te_out
+    for n, z in events:                                     # duct and hub at the ring levels before the TE
+        if n == "te" or z >= z_te:
+            continue
+        A[L[n], R["din"]] = pt_z([shroud], z)
+        A[L[n], R["dout"]] = pt_z(outer_duct, z)
+        h = pt_z([hub_mid, nose_r], z)
+        if h is not None:
+            A[L[n], R["hub"]] = h
+    for k, g in enumerate(rings):
+        A[L[f"le{k}"], R[f"rin{k}"]] = corner(g["le"], [g["inner"]])
+        A[L[f"le{k}"], R[f"rout{k}"]] = corner(g["le"], [g["outer"]])
+        A[L[f"tr{k}"], R[f"rin{k}"]] = corner(g["te"], [g["inner"]])
+        A[L[f"tr{k}"], R[f"rout{k}"]] = corner(g["te"], [g["outer"]])
+        z0, z1 = A[L[f"le{k}"], R[f"rin{k}"]][0][1], A[L[f"tr{k}"], R[f"rin{k}"]][0][1]
+        for n, z in events:
+            if z0 < z < z1:
+                A[L[n], R[f"rin{k}"]] = pt_z([g["inner"]], z)
+                A[L[n], R[f"rout{k}"]] = pt_z([g["outer"]], z)
+    AF = {k: set(v[1]) for k, v in A.items() if v is not None}
+    A = {k: np.asarray(v[0], float) for k, v in A.items() if v is not None}
+    zref = {}
+    for i, n in enumerate(levels):
+        zs = [p[1] for (li, _), p in A.items() if li == i]
+        zref[i] = z_in if n == "inlet" else z_out if n == "outlet" else float(np.mean(zs))
+    for i in range(len(levels)):
+        q = pt_z([ff], zref[i])
+        A[i, R["ff"]] = np.array(q[0]) if q is not None else np.array([np.nanmax(C(ff)[:, 0]), zref[i]])
+        AF[i, R["ff"]] = {ff}
+        if levels[i] in ("inlet", "outlet"):
+            A[i, R["ff"]][1] = zref[i]
+    A[L["inlet"], R["core"]] = np.array([c, z_in])
+    A[L["outlet"], R["core"]] = np.array([c, z_out])
+    for i in (L["inlet"], L["outlet"]):                      # every vertex of the end levels is on that face
+        for j in range(len(rows)):
+            AF.setdefault((i, j), set()).add(inlet if i == L["inlet"] else outlet)
+    return A, AF, levels, rows, zref
+
+
+def complete(A, n_levels, n_rows, zref):
+    """positions of the vertices without an anchor: (1) along their row, r linear in z between the anchored
+    levels (constant beyond them); (2) along every level, r made strictly increasing (a value out of order is
+    re-interpolated between its anchored neighbours); z = the level's reference, or between anchored rows"""
+    zr = np.array([zref[i] for i in range(n_levels)])
+    G = {}
+    for j in range(n_rows):
+        ks = [i for i in range(n_levels) if (i, j) in A]
+        for i in range(n_levels):
+            if (i, j) in A:
+                G[i, j] = np.array(A[i, j], float)
+            elif ks:
+                r = float(np.interp(zr[i], zr[ks], [A[k, j][0] for k in ks]))
+                G[i, j] = np.array([r, zr[i]])
+    for i in range(n_levels):
+        anch = {j for j in range(n_rows) if (i, j) in A}
+        r = np.array([G[i, j][0] if (i, j) in G else np.nan for j in range(n_rows)])
+        good = np.zeros(n_rows, bool)
+        prev = -np.inf
+        for j in range(n_rows):
+            nxt = min([r[k] for k in anch if k > j], default=np.inf)
+            if j in anch or (not np.isnan(r[j]) and prev < r[j] < nxt and (j not in anch)):
+                good[j] = j in anch or True
+                prev = r[j]
+        good[list(anch)] = True
+        idx = np.flatnonzero(good)
+        for j in range(n_rows):
+            if good[j]:
+                continue
+            a = idx[idx < j].max() if (idx < j).any() else None
+            b = idx[idx > j].min() if (idx > j).any() else None
+            ra = r[a] if a is not None else 0.0
+            rb = r[b] if b is not None else ra + 1.0
+            a_ = a if a is not None else -1
+            b_ = b if b is not None else n_rows
+            r[j] = ra + (j - a_) / (b_ - a_) * (rb - ra)
+        # unanchored rows squeezed together (e.g. a ring's two rows carried past its edges): spread them evenly
+        # between the anchored rows around them when a gap is below a quarter of the even spacing
+        ka = sorted(anch)
+        for a, b in zip(ka[:-1], ka[1:]):
+            if b - a < 2:
+                continue
+            even = (r[b] - r[a]) / (b - a)
+            gaps = np.diff(r[a:b + 1])
+            if gaps.min() < 0.25 * even:
+                r[a + 1:b] = r[a] + even * np.arange(1, b - a)
+        known = sorted(anch)
+        for j in range(n_rows):
+            if j in anch:
+                continue
+            lo = max([k for k in known if k < j], default=None)
+            hi = min([k for k in known if k > j], default=None)
+            if lo is not None and hi is not None:
+                z = A[i, lo][1] + (j - lo) / (hi - lo) * (A[i, hi][1] - A[i, lo][1])
+            else:
+                z = zr[i]
+            G[i, j] = np.array([r[j], z])
+    return G
+
+
+# ---------------------------------------------------------------------------------------------- blocking
+def solid_cells(levels, rows, n_rings):
+    """{(level interval i, cell)}: cell 'core' = the butterfly core block, j = between rows j and j + 1"""
+    L = {n: i for i, n in enumerate(levels)}
+    R = {n: j for j, n in enumerate(rows)}
+    out = set()
+    out |= {(L["tip"], "core"), (L["tip"], R["core"])}                         # front nose
+    out |= {(L["if1"], "core")} | {(L["if1"], j) for j in (R["core"], R["hub"], R["din"])}   # machine region
+    for i in range(L["if2"], L["te"]):                                          # hub and duct wall
+        out |= {(i, "core"), (i, R["core"]), (i, R["din"])}
+    for k in range(n_rings):
+        for i in range(L[f"le{k}"], L[f"tr{k}"]):
+            out.add((i, R[f"rin{k}"]))
+    return out
+
+
+def build(cad, roles: dict, core: float = CORE, n_half: int = 2):
+    """Blocking of the ring diffuser sector: topology by ops, vertices moved onto the section layouts.
+    n_half: blocks per 45 deg in the circumferential direction (1 = plain butterfly, 2 = stations every 22.5 deg)"""
+    rings = _ring_groups(cad, roles)
+    dirs = [90.0 * k / (2 * n_half) for k in range(2 * n_half + 1)]
+    lays, meta = {}, None
+    for d in dirs:
+        A, AF, levels, rows, zref = layout(cad, roles, d, rings, core)
+        lays[d] = (complete(A, len(levels), len(rows), zref), zref, AF)
+        meta = (levels, rows)
+    levels, rows = meta
+    nL, nR = len(levels), len(rows)
+
+    lo, hi = cad.bbox()
+    X, Y = float(hi[0]), float(hi[1])
+    bl = init_box([0.0, 0.0, lo[2]], [X, Y, hi[2]])
+    ends = faces_on_plane(bl, [0, 0, lo[2]], [0, 0, 1]) + faces_on_plane(bl, [0, 0, hi[2]], [0, 0, 1])
+    sym = faces_on_plane(bl, [0, 0, 0], [1, 0, 0]) + faces_on_plane(bl, [0, 0, 0], [0, 1, 0])
+    ogrid(bl, [0], open_faces=ends + sym, offset=0.3)            # butterfly: core + 2 outer blocks
+    P = np.asarray(bl.X)
+    cx = float(np.min(P[(np.abs(P[:, 1]) < 1e-9) & (P[:, 0] > 1e-9), 0]))   # core corner on y = 0
+    cy = float(np.min(P[(np.abs(P[:, 0]) < 1e-9) & (P[:, 1] > 1e-9), 1]))   # core corner on x = 0
+    # circumferential stations: split the two outer blocks (and with them the core) n_half - 1 times
+    for k in range(1, n_half):
+        t = k / n_half
+        split(bl, edge_along(bl, [X, Y * (t + 0.5 / n_half) * 0.999, lo[2]], [0, 1, 0]), at=[X, Y * t, lo[2]], coord=1,
+              same_fraction=True)
+        split(bl, edge_along(bl, [X * (t + 0.5 / n_half) * 0.999, Y, lo[2]], [1, 0, 0]), at=[X * t, Y, lo[2]], coord=0,
+              same_fraction=True)
+    zs = np.linspace(lo[2], hi[2], nL)
+    for z in zs[1:-1]:                                          # levels (provisional z)
+        split(bl, edge_along(bl, [0, 0, (z + zs[-1]) / 2], [0, 0, 1]), at=[0, 0, z])
+    fr = np.linspace(0, 1, nR)                                  # rows (provisional fractions core -> box)
+    for jj in range(1, nR - 1):
+        xt = cx + fr[jj] * (X - cx)
+        split(bl, edge_along(bl, [X - 1e-3 * X, 0, zs[0]], [1, 0, 0]), at=[xt, 0, 0], coord=0, same_fraction=True)
+
+    # radial lines (inner end on the core boundary, outer end on the box) per direction
+    lines = {}
+    for d in dirs:
+        q = d / 45.0 if d <= 45 else (90.0 - d) / 45.0             # 0..1 along the box side
+        if d <= 45:
+            lines[d] = (np.array([cx, cy * q]), np.array([X, Y * q]))
+        else:
+            lines[d] = (np.array([cx * q, cy]), np.array([X * q, Y]))
+    P = np.asarray(bl.X)
+    scale = max(X, Y)
+    ident = {}
+    for v, p in enumerate(P):
+        i = int(np.argmin(np.abs(zs - p[2])))
+        xy = p[:2]
+        if np.all(np.abs(xy) < 1e-9 * scale):
+            ident[v] = (i, "axis", None)
+            continue
+        if xy[0] < cx * (1 - 1e-9) and xy[1] < cy * (1 - 1e-9):   # inside the core square: a core-interior vertex
+            ident[v] = (i, "cmid", (round(xy[0] / cx, 6), round(xy[1] / cy, 6)))
+            continue
+        best = None
+        for d, (a, b) in lines.items():
+            u = b - a
+            t = float(np.dot(xy - a, u) / np.dot(u, u))
+            dist = float(np.linalg.norm(a + np.clip(t, 0, 1) * u - xy))
+            if best is None or dist < best[0]:
+                best = (dist, d, t)
+        ident[v] = (i, _row(fr, best[2]), best[1])
+
+    targets, vf = {}, {}
+    symf = _symmetry_faces(cad, roles)                    # {0.0: face on y = 0, 90.0: face on x = 0}
+    L = {n: i for i, n in enumerate(levels)}
+    front, rear = _front_nose(cad, roles), _rear_nose(cad, roles)
+    end_face = {L["inlet"]: lays[0.0][2][L["inlet"], 0], L["outlet"]: lays[0.0][2][L["outlet"], 0]}
+    nose_at = {L["tip"]: front, L["te"]: rear}
+    z_axis = {}
+    for v, (i, j, d) in ident.items():
+        if j != "axis":
+            continue
+        _, zref, _ = lays[0.0]
+        z = zref[i]
+        f = {symf[0.0], symf[90.0]}
+        if i == L["tip"]:
+            z = float(np.nanmin(Section(cad, roles, 0.0).curve(front)[:, 1])); f.add(front)
+        elif i == L["te"]:
+            z = float(np.nanmax(Section(cad, roles, 0.0).curve(rear)[:, 1])); f.add(rear)
+        elif i in end_face:
+            f |= end_face[i]
+        z_axis[i] = z
+        targets[v], vf[v] = (0.0, 0.0, z), f
+    for v, (i, j, d) in ident.items():
+        if j == "axis":
+            continue
+        if j == "cmid":                                        # core interior: between the axis and the core row
+            fx, fy = d
+            dd = 0.0 if fy == 0 else 90.0 if fx == 0 else 45.0
+            lay, _, AF = lays[dd]
+            r_c, z_c = lay[i, 0]
+            x, y = fx * r_c * (1 if dd != 45.0 else 1 / math.sqrt(2)), fy * r_c * (1 if dd != 45.0 else 1 / math.sqrt(2))
+            if dd == 90.0:
+                x, y = 0.0, fy * r_c
+            if dd == 0.0:
+                x, y = fx * r_c, 0.0
+            w = math.hypot(x, y) / max(r_c, 1e-12)
+            z = z_axis.get(i, z_c) + w * (z_c - z_axis.get(i, z_c))
+            targets[v] = (x, y, z)
+            f = set()
+            if fy == 0: f.add(symf[0.0])
+            if fx == 0: f.add(symf[90.0])
+            if i in nose_at: f.add(nose_at[i])
+            if i in end_face: f |= end_face[i]
+            vf[v] = f
+            continue
+        lay, _, AF = lays[d]
+        r, z = lay[i, j]
+        ph = math.radians(d)
+        targets[v] = (r * math.cos(ph), r * math.sin(ph), z)
+        vf[v] = set(AF.get((i, j), set())) | ({symf[d]} if d in symf else set())
+    move_many(bl, targets, vf)
+
+    solid = solid_cells(levels, rows, len(rings))
+    drop = []
+    for b, c8 in enumerate(bl.blocks):
+        ids = [ident[v] for v in c8]
+        i = min(t[0] for t in ids)
+        rs = {t[1] for t in ids}
+        cell = "core" if rs & {"axis", "cmid"} else min(rs)
+        if (i, cell) in solid:
+            drop.append(b)
+    m = delete(bl, drop)
+    bl.meta.update(levels=levels, rows=rows, rings=rings,
+                   ident={m[v]: [i, j, (list(d) if isinstance(d, tuple) else d)] for v, (i, j, d) in ident.items() if v in m})
+    return bl
+
+
+def _symmetry_faces(cad, roles):
+    """the symmetry face on y = 0 (key 0.0) and on x = 0 (key 90.0)"""
+    P, I = cad.face_samples()
+    out = {}
+    for f in roles.get("symmetry_a", []) + roles.get("symmetry_b", []):
+        Q = P[I == f]
+        out[0.0 if np.abs(Q[:, 1]).max() < np.abs(Q[:, 0]).max() else 90.0] = f
+    return out
+
+
+def _row(fr, f):
+    return int(np.argmin(np.abs(fr - f)))
+
+
+def _front_nose(cad, roles):
+    P, I = cad.face_samples()
+    return min(roles["hub"], key=lambda f: P[I == f][:, 2].mean())
+
+
+def _rear_nose(cad, roles):
+    P, I = cad.face_samples()
+    return max(roles["hub"], key=lambda f: P[I == f][:, 2].mean())

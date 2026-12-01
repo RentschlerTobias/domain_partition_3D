@@ -380,6 +380,7 @@ def ogrid(bl: Blocking, blocks, open_faces=(), offset: float = 0.3) -> list[int]
                 fk = frozenset(c8[i] for i in q)
                 if fk <= (k | {inner[v] for v in k if v in inner}) and len(fk & k) == 2:
                     bl.fassoc[fk] = srf
+    bl.meta["last_ogrid_inner"] = {int(v): int(w) for v, w in inner.items()}
     bl._record("ogrid", blocks=S, open_faces=[sorted(f) for f in open_set], offset=offset)
     return list(range(first_new, len(bl.blocks)))
 

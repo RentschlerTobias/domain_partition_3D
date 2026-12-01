@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from hexdp.core.blockstructure import FACE_CORNERS
 from hexdp.topdown.blocking import delete, edge_along, faces_on_plane, init_box, move_many, ogrid, split
 
 CORE = 0.25          # butterfly core half width, relative to the hub radius ... set from the hub below
@@ -134,7 +135,7 @@ def _ring_groups(cad, roles):
 
 
 # ---------------------------------------------------------------------------------------------- layout
-def layout(cad, roles, deg, rings, core):
+def layout(cad, roles, deg, rings, core, margin=0.0):
     """Anchors of the section at deg: ({(level, row): (r, z)}, {(level, row): CAD faces of the anchor}, levels,
     rows, reference z per level)"""
     sec = Section(cad, roles, deg)
@@ -198,8 +199,9 @@ def layout(cad, roles, deg, rings, core):
     c = core * r_hub / max(math.cos(math.radians(deg)), math.sin(math.radians(deg)))   # core square boundary
 
     events = [("te", float(te_out[0][1]))]
-    for k, g in enumerate(rings):
-        events += [(f"le{k}", float(np.nanmean(C(g["le"])[:, 1]))), (f"tr{k}", float(np.nanmean(C(g["te"])[:, 1])))]
+    for k, g in enumerate(rings):        # with a margin: the levels of the box around the ring (O-grid)
+        events += [(f"le{k}", float(np.nanmin(C(g["le"])[:, 1])) - margin),
+                   (f"tr{k}", float(np.nanmax(C(g["te"])[:, 1])) + margin)]
     events.sort(key=lambda e: e[1])
     levels = ["inlet", "tip", "if1", "if2"] + [e[0] for e in events] + ["outlet"]
     rows = ["core", "hub", "din", "dout"] + [f"{s}{k}" for k in range(len(rings)) for s in ("rin", "rout")] + ["ff"]
@@ -233,16 +235,35 @@ def layout(cad, roles, deg, rings, core):
         h = pt_z([hub_mid, nose_r], z)
         if h is not None:
             A[L[n], R["hub"]] = h
+    ring_pts = {}
     for k, g in enumerate(rings):
-        A[L[f"le{k}"], R[f"rin{k}"]] = corner(g["le"], [g["inner"]])
-        A[L[f"le{k}"], R[f"rout{k}"]] = corner(g["le"], [g["outer"]])
-        A[L[f"tr{k}"], R[f"rin{k}"]] = corner(g["te"], [g["inner"]])
-        A[L[f"tr{k}"], R[f"rout{k}"]] = corner(g["te"], [g["outer"]])
-        z0, z1 = A[L[f"le{k}"], R[f"rin{k}"]][0][1], A[L[f"tr{k}"], R[f"rin{k}"]][0][1]
+        le_in, le_out = corner(g["le"], [g["inner"]]), corner(g["le"], [g["outer"]])
+        te_i, te_o = corner(g["te"], [g["inner"]]), corner(g["te"], [g["outer"]])
+        if margin <= 0:                     # the ring rows on the ring itself (the ring block is deleted)
+            A[L[f"le{k}"], R[f"rin{k}"]], A[L[f"le{k}"], R[f"rout{k}"]] = le_in, le_out
+            A[L[f"tr{k}"], R[f"rin{k}"]], A[L[f"tr{k}"], R[f"rout{k}"]] = te_i, te_o
+            z0, z1 = le_in[0][1], te_i[0][1]
+            for n, z in events:
+                if z0 < z < z1:
+                    A[L[n], R[f"rin{k}"]] = pt_z([g["inner"]], z)
+                    A[L[n], R[f"rout{k}"]] = pt_z([g["outer"]], z)
+            continue
+        # a box with the margin around the ring (free vertices), the ring points for the O-grid inside it
+        off = lambda q, dr, dz: (np.asarray(q[0]) + [dr, dz], set())
+        A[L[f"le{k}"], R[f"rin{k}"]] = off(le_in, -margin, -margin)
+        A[L[f"le{k}"], R[f"rout{k}"]] = off(le_out, margin, -margin)
+        A[L[f"tr{k}"], R[f"rin{k}"]] = off(te_i, -margin, margin)
+        A[L[f"tr{k}"], R[f"rout{k}"]] = off(te_o, margin, margin)
+        ring_pts[k, L[f"le{k}"], "in"], ring_pts[k, L[f"le{k}"], "out"] = le_in, le_out
+        ring_pts[k, L[f"tr{k}"], "in"], ring_pts[k, L[f"tr{k}"], "out"] = te_i, te_o
+        z0, z1 = le_in[0][1], te_i[0][1]
         for n, z in events:
-            if z0 < z < z1:
-                A[L[n], R[f"rin{k}"]] = pt_z([g["inner"]], z)
-                A[L[n], R[f"rout{k}"]] = pt_z([g["outer"]], z)
+            if L[f"le{k}"] < L[n] < L[f"tr{k}"]:
+                zc = min(max(z, z0 + 1e-6), z1 - 1e-6)
+                qi, qo = pt_z([g["inner"]], zc), pt_z([g["outer"]], zc)
+                ring_pts[k, L[n], "in"], ring_pts[k, L[n], "out"] = qi, qo
+                A[L[n], R[f"rin{k}"]] = off(qi, -margin, 0.0)
+                A[L[n], R[f"rout{k}"]] = off(qo, margin, 0.0)
     AF = {k: set(v[1]) for k, v in A.items() if v is not None}
     A = {k: np.asarray(v[0], float) for k, v in A.items() if v is not None}
     zref = {}
@@ -260,7 +281,7 @@ def layout(cad, roles, deg, rings, core):
     for i in (L["inlet"], L["outlet"]):                      # every vertex of the end levels is on that face
         for j in range(len(rows)):
             AF.setdefault((i, j), set()).add(inlet if i == L["inlet"] else outlet)
-    return A, AF, levels, rows, zref
+    return A, AF, levels, rows, zref, ring_pts
 
 
 def complete(A, n_levels, n_rows, zref):
@@ -324,7 +345,7 @@ def complete(A, n_levels, n_rows, zref):
 
 
 # ---------------------------------------------------------------------------------------------- blocking
-def solid_cells(levels, rows, n_rings):
+def solid_cells(levels, rows, n_rings, ring_ogrid=False):
     """{(level interval i, cell)}: cell 'core' = the butterfly core block, j = between rows j and j + 1"""
     L = {n: i for i, n in enumerate(levels)}
     R = {n: j for j, n in enumerate(rows)}
@@ -333,21 +354,21 @@ def solid_cells(levels, rows, n_rings):
     out |= {(L["if1"], "core")} | {(L["if1"], j) for j in (R["core"], R["hub"], R["din"])}   # machine region
     for i in range(L["if2"], L["te"]):                                          # hub and duct wall
         out |= {(i, "core"), (i, R["core"]), (i, R["din"])}
-    for k in range(n_rings):
+    for k in range(n_rings if not ring_ogrid else 0):
         for i in range(L[f"le{k}"], L[f"tr{k}"]):
             out.add((i, R[f"rin{k}"]))
     return out
 
 
-def build(cad, roles: dict, core: float = CORE, n_half: int = 2):
+def build(cad, roles: dict, core: float = CORE, n_half: int = 2, ring_margin: float = 0.0):
     """Blocking of the ring diffuser sector: topology by ops, vertices moved onto the section layouts.
     n_half: blocks per 45 deg in the circumferential direction (1 = plain butterfly, 2 = stations every 22.5 deg)"""
     rings = _ring_groups(cad, roles)
     dirs = [90.0 * k / (2 * n_half) for k in range(2 * n_half + 1)]
     lays, meta = {}, None
     for d in dirs:
-        A, AF, levels, rows, zref = layout(cad, roles, d, rings, core)
-        lays[d] = (complete(A, len(levels), len(rows), zref), zref, AF)
+        A, AF, levels, rows, zref, rp = layout(cad, roles, d, rings, core, ring_margin)
+        lays[d] = (complete(A, len(levels), len(rows), zref), zref, AF, rp)
         meta = (levels, rows)
     levels, rows = meta
     nL, nR = len(levels), len(rows)
@@ -415,7 +436,7 @@ def build(cad, roles: dict, core: float = CORE, n_half: int = 2):
     for v, (i, j, d) in ident.items():
         if j != "axis":
             continue
-        _, zref, _ = lays[0.0]
+        _, zref, _, _ = lays[0.0]
         z = zref[i]
         f = {symf[0.0], symf[90.0]}
         if i == L["tip"]:
@@ -432,7 +453,7 @@ def build(cad, roles: dict, core: float = CORE, n_half: int = 2):
         if j == "cmid":                                        # core interior: between the axis and the core row
             fx, fy = d
             dd = 0.0 if fy == 0 else 90.0 if fx == 0 else 45.0
-            lay, _, AF = lays[dd]
+            lay, _, AF, _ = lays[dd]
             r_c, z_c = lay[i, 0]
             x, y = fx * r_c * (1 if dd != 45.0 else 1 / math.sqrt(2)), fy * r_c * (1 if dd != 45.0 else 1 / math.sqrt(2))
             if dd == 90.0:
@@ -449,21 +470,57 @@ def build(cad, roles: dict, core: float = CORE, n_half: int = 2):
             if i in end_face: f |= end_face[i]
             vf[v] = f
             continue
-        lay, _, AF = lays[d]
+        lay, _, AF, _ = lays[d]
         r, z = lay[i, j]
         ph = math.radians(d)
         targets[v] = (r * math.cos(ph), r * math.sin(ph), z)
         vf[v] = set(AF.get((i, j), set())) | ({symf[d]} if d in symf else set())
     move_many(bl, targets, vf)
 
-    solid = solid_cells(levels, rows, len(rings))
-    drop = []
+    # O-grid around every ring: the box blocks of ring k, open on the symmetry planes; the shrunk core goes onto
+    # the ring and is deleted
+    ring_core = []
+    R_ = {n: j for j, n in enumerate(rows)}
+    L_ = {n: i for i, n in enumerate(levels)}
+    for k in range(len(rings) if ring_margin > 0 else 0):
+        rin, rout = R_[f"rin{k}"], R_[f"rout{k}"]
+        i0, i1 = L_[f"le{k}"], L_[f"tr{k}"]
+        sel = [b for b, c8 in enumerate(bl.blocks)
+               if all(isinstance(ident[v][1], int) and ident[v][1] in (rin, rout) and i0 <= ident[v][0] <= i1 for v in c8)]
+        F = bl.faces()
+        open_ = []
+        for b in sel:
+            for q in FACE_CORNERS.values():
+                fk = frozenset(bl.blocks[b][x] for x in q)
+                ds = {ident[v][2] for v in fk}
+                if ds in ({0.0}, {90.0}):
+                    open_.append(fk)
+        ogrid(bl, sel, open_faces=open_, offset=0.3)
+        inner = bl.meta.pop("last_ogrid_inner")
+        tg, ff_ = {}, {}
+        for v, w in inner.items():
+            i, j, d = ident[v]
+            side = "in" if j == rin else "out"
+            q = lays[d][3].get((k, i, side))
+            if q is None:
+                continue
+            (r, z), fs = q
+            ph = math.radians(d)
+            tg[w] = (r * math.cos(ph), r * math.sin(ph), z)
+            ff_[w] = set(fs) | ({symf[d]} if d in symf else set())
+            ident[w] = (i, f"ring{k}{side}", d)
+        move_many(bl, tg, ff_)
+        ring_core += sel
+
+    solid = solid_cells(levels, rows, len(rings), ring_ogrid=ring_margin > 0)
+    drop = list(ring_core)
     for b, c8 in enumerate(bl.blocks):
         ids = [ident[v] for v in c8]
         i = min(t[0] for t in ids)
         rs = {t[1] for t in ids}
-        cell = "core" if rs & {"axis", "cmid"} else min(rs)
-        if (i, cell) in solid:
+        ints = [r for r in rs if isinstance(r, int)]
+        cell = "core" if rs & {"axis", "cmid"} else (min(ints) if ints else None)
+        if (i, cell) in solid and b not in drop:
             drop.append(b)
     m = delete(bl, drop)
     bl.meta.update(levels=levels, rows=rows, rings=rings,

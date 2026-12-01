@@ -24,7 +24,10 @@ from hexdp.io.blocks_vtk import read_blocks_vtk
 from hexdp.pipeline.legacy import run_module
 
 PARAMS = {
-    "roles": ParamSpec("", "roles JSON of the STEP faces (default: roles.json next to the STEP)", kind="path"),
+    "wall_cad": ParamSpec("", "STEP of the wall faces (with a phi_sweep roles.json next to it); empty: the geometry "
+                          "itself when it is such a STEP, else the one wall-face STEP below the geometry's folder "
+                          "(e.g. walls/walls.step next to a closed fluid domain)", kind="path"),
+    "roles": ParamSpec("", "roles JSON of the wall faces (default: roles.json next to the wall STEP)", kind="path"),
     "phi_step": ParamSpec(2.5, "angle between the meridional sections", unit="deg", lower=0.1),
     "sym_offset": ParamSpec(0.25, "sections at the sector ends are cut this far inside (CAD face seams)", unit="deg",
                             lower=0.0, upper=2.0),
@@ -38,7 +41,8 @@ PARAMS = {
                           "family); empty = greedy collapse on this sample", kind="path"),
     "blunt": ParamSpec(0.0, "knife edges: cut the wall where it is thinner than blunt * wall thickness (changes the "
                        "geometry; 0.1 lifts the canada ring-3 knife TE from sJ 0.036 to 0.054)", lower=0.0, upper=0.5),
-    "workers": ParamSpec(2, "worker processes", lower=1),
+    "workers": ParamSpec(2, "worker processes of the 2D collapse and the sweep, inside the job's CPUs (more workers, up "
+                         "to the core count: shorter run time, same result)", lower=1),
 }
 
 
@@ -47,22 +51,44 @@ def roles_path(geo_path, params):
     return p if str(p) not in ("", ".") else Path(geo_path).with_name("roles.json")
 
 
-def _wall_step_hint(path) -> str:
-    """Name STEPs below the geometry's folder that come with a phi_sweep roles file (an input generator may write
-    the fluid domain and the wall faces side by side)."""
+def _is_wall_roles(rf) -> bool:
+    """A phi_sweep roles file: {"faces": [{index, role, label}, ...], ...}."""
+    try:
+        d = json.load(open(rf))
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(d, dict) and isinstance(d.get("faces"), list) and bool(d["faces"]) \
+        and isinstance(d["faces"][0], dict)
+
+
+def _wall_steps(path) -> list[Path]:
+    """STEPs below the geometry's folder (not the geometry) that come with a phi_sweep roles file: an input
+    generator may write the closed fluid domain and its wall faces side by side."""
     base = Path(path).parent
-    found = []
-    for st in sorted([*base.glob("*/*.st*p"), *base.glob("*.st*p")]):
-        rf = st.with_name("roles.json")
-        if st.resolve() == Path(path).resolve() or not rf.is_file():
-            continue
-        try:
-            d = json.load(open(rf))
-        except Exception:  # noqa: BLE001
-            continue
-        if isinstance(d, dict) and isinstance(d.get("faces"), list) and d["faces"] and isinstance(d["faces"][0], dict):
-            found.append(str(st.relative_to(base)))
+    return [st for st in sorted([*base.glob("*/*.st*p"), *base.glob("*.st*p")])
+            if st.resolve() != Path(path).resolve() and _is_wall_roles(st.with_name("roles.json"))]
+
+
+def _wall_step_hint(path) -> str:
+    found = [str(st.relative_to(Path(path).parent)) for st in _wall_steps(path)]
     return f"; a wall-face STEP with such a roles file is next to it: {', '.join(found)}" if found else ""
+
+
+def wall_input(geo_path, params) -> tuple[Path | None, str]:
+    """(wall STEP, how it was found): parameter wall_cad, else the geometry, else the one wall STEP below its
+    folder; (None, why not) when there is none or more than one."""
+    given = str(params.get("wall_cad") or "")
+    if given not in ("", "."):
+        return Path(given), "parameter wall_cad"
+    p = Path(geo_path)
+    if p.suffix.lower() in (".stp", ".step") and _is_wall_roles(roles_path(p, params)):
+        return p, "the geometry"
+    found = _wall_steps(p)
+    if len(found) == 1:
+        return found[0], f"{found[0].relative_to(p.parent)} next to the geometry (parameter wall_cad)"
+    if len(found) > 1:
+        return None, f"several wall-face STEPs next to the geometry ({', '.join(str(f) for f in found)}): set wall_cad"
+    return None, ""
 
 
 class PhiSweepStrategy:
@@ -77,9 +103,20 @@ class PhiSweepStrategy:
             return Score.no("pythonOCC is not installed (meridional sections of the CAD faces)",
                             missing=("backend occ",))
         path = getattr(geo, "path", None)
-        if not path or not str(path).lower().endswith((".stp", ".step")):
+        if not path:
             return Score.no("phi_sweep reads a STEP of wall faces", missing=("STEP file",))
-        rp = roles_path(path, {})
+        step, how = wall_input(path, {})
+        if step is not None and how != "the geometry":   # a closed fluid domain with its wall faces next to it
+            sc = self._wall_score(step, {})
+            if sc.ok:
+                return Score(sc.value, [f"wall faces from {how}", *sc.reasons], sc.missing)
+        if not str(path).lower().endswith((".stp", ".step")):
+            return Score.no("phi_sweep reads a STEP of wall faces" + (f" ({how})" if how else ""),
+                            missing=("STEP file",))
+        return self._wall_score(path, {})
+
+    def _wall_score(self, path, params):
+        rp = roles_path(path, params)
         if not rp.exists():
             return Score(0.1, ["needs a roles file (parameter roles)"], ["roles.json with wall/far_field/interface"])
         d = json.load(open(rp))
@@ -100,10 +137,14 @@ class PhiSweepStrategy:
 
     def run(self, geo, features, params, ctx):
         ws = Path(ctx.workspace)
-        rp = roles_path(geo.path, params)
+        step, how = wall_input(geo.path, params)
+        if step is None:
+            raise ValueError("phi_sweep: no wall-face STEP: " + (how or "set wall_cad"))
+        rp = roles_path(step, params)
+        ctx.decide("phi_sweep", f"wall faces {step.name}", [f"from {how}", f"roles {rp}"])
         if not (ws / "domain").is_dir() or not any((ws / "domain").glob("dom_*.json")):
             run_module(ctx, "hexdp.strategies.phi_sweep.meridional",
-                       ["--step", geo.path, "--roles", rp, "--out", ws, "--phi-step", params["phi_step"],
+                       ["--step", step, "--roles", rp, "--out", ws, "--phi-step", params["phi_step"],
                         "--sym-offset", params["sym_offset"]], "meridional.log", occ=True)
         if not (ws / "cgrid" / "walls.json").exists():
             run_module(ctx, "hexdp.strategies.phi_sweep.thin2d", ["--dir", ws, "--thin-ratio", params["thin_ratio"]],
@@ -123,7 +164,7 @@ class PhiSweepStrategy:
                         "--workers", params["workers"]], "sweep3d_c.log", cwd=ws / "cgrid",
                        env={"HEXDP_CG_BLUNT": str(params["blunt"])})
         bs = read_blocks_vtk(out)
-        bs.meta["cad"] = str(geo.path)
+        bs.meta["cad"] = str(step)
         bs.meta["roles"] = str(rp)
         return bs
 

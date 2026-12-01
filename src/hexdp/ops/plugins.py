@@ -7,6 +7,8 @@ and Hausdorff guards, beam search over collapse sequences.
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 
 from hexdp.contracts import ParamSpec, Score
@@ -54,6 +56,17 @@ class BlockCollapseOp:
                         "--h", params["h"], "--tol", params["tol"], "--sj-floor", params["sj_floor"],
                         "--htol", params["htol"], "--width", params["width"], "--depth", params["depth"],
                         "--workers", params["workers"]], "block_collapse.log")
+        if not best.exists():                          # no sheet could be removed within the guards
+            rec = out / "records.json"
+            why = ""
+            if rec.exists():
+                n = len(json.loads(rec.read_text()).get("records") or [])
+                why = f" ({n} candidate collapses rejected, see block_collapse.log)"
+            res = copy.copy(bs)                        # the same blocks, own meta (the input stays as it was)
+            res.meta = {**bs.meta, "warnings": [*(bs.meta.get("warnings") or []),
+                        f"block_collapse: no admissible collapse{why}; the block structure is unchanged "
+                        f"({bs.n_blocks} blocks)"]}
+            return res
         res = read_blocks_vtk(best)
         res.meta.update({k: v for k, v in bs.meta.items() if k not in ("source", "block_field")})
         res.meta["source"] = str(best)

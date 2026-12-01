@@ -431,11 +431,23 @@ def job_status(job_id: str) -> dict:
     if logs:
         lines = [ln for ln in logs[-1].read_text(errors="replace").splitlines() if ln.strip()]
         last = lines[-1][:300] if lines else ""
-    if (d / "rows.json").exists():                                  # a validation job: runs finished so far
-        st["runs_done"] = len(json.loads((d / "rows.json").read_text())["rows"])
-        st["runs_total"] = len(json.loads((d / "runs.json").read_text()))
+    if (d / "runs.json").exists():                                  # a validation job: runs finished so far
+        runs = json.loads((d / "runs.json").read_text())
+        rows = json.loads((d / "rows.json").read_text())["rows"] if (d / "rows.json").exists() else []
+        st["runs_done"], st["runs_total"] = len(rows), len(runs)
+        st["rows"] = [{"run": i, "parameters": r.get("parameters"), "accept": r.get("accept"), "blocks": r.get("blocks"),
+                       "min_sj": r.get("min_sj")} for i, r in enumerate(rows)]
+        if st.get("state") == "running" and len(rows) < len(runs):
+            st["running"] = {"run": len(rows), "parameters": runs[len(rows)]}
+            subs = sorted((q for q in d.iterdir() if q.is_dir()), key=lambda q: q.stat().st_mtime)
+            if subs:                                                # the active stage log of the running run
+                logs = sorted(subs[-1].rglob("*.log"), key=lambda p: p.stat().st_mtime)
+                if logs:
+                    lines = [ln for ln in logs[-1].read_text(errors="replace").splitlines() if ln.strip()]
+                    last = lines[-1][:300] if lines else ""
     st["elapsed_s"] = round((st.get("end") or time.time()) - st["start"], 1) if st.get("start") else None
-    return {"job_id": job_id, **_jsonable(st), "active_log": logs[-1].name if logs else None, "last_line": last}
+    return {"job_id": job_id, **_jsonable(st), "active_log": str(logs[-1].relative_to(d)) if logs else None,
+            "last_line": last}
 
 
 @tool
@@ -569,7 +581,8 @@ def block_op(bs_id: str, op: str, params: dict | None = None, cpus: str | None =
     s.blocks[bid] = {"bs": new, "geo_id": entry["geo_id"], "origin": f"{op}({bs_id})", "job": entry.get("job"),
                      "ops": entry.get("ops", []) + [{"name": op, "params": _paths(plugin, params)}], "exports": []}
     return {"applied": True, "bs_id": bid, "workspace": str(ctx.workspace), "reasons": sc.reasons,
-            "before": entry["bs"].n_blocks, "summary": _jsonable(new.summary(geo))}
+            "before": entry["bs"].n_blocks, "summary": _jsonable(new.summary(geo)),
+            "warnings": [w for w in new.meta.get("warnings") or [] if w not in (entry["bs"].meta.get("warnings") or [])]}
 
 
 @tool
@@ -666,7 +679,9 @@ def validate_workflow(workflow: str, runs: list[dict[str, str]], cpus: str | Non
     """Run a workflow (a name from save_workflow or a path) for several parameter sets, e.g.
     [{"sample": "tistos_s1_0317"}, {"sample": "tistos_s1_0527"}], in one background job (sequentially);
     wait_job, then job_result lists per run: valid, blocks, min_sj, accept. Reuse files that a sample does
-    not have are skipped; each validation job runs in fresh workspaces."""
+    not have are skipped; each validation job runs in fresh workspaces. cpus replaces the workflow's resources
+    (cpu_list and cores) for this job; worker counts of a strategy (e.g. phi_sweep 'workers') are processes inside
+    these CPUs. job_status shows the finished rows, the running run and its active stage log."""
     from hexdp.pipeline.case import load_case
     from hexdp.pipeline.jobs import start_batch
 

@@ -7,8 +7,10 @@ deg plus a quarter butterfly on the axis, TFI fill (sweep3d).
 ``cgrid``: as ``sweep`` plus C-layers around thin walls (baffles): wall detection and sections in the
 wall CAD (wall_faces, pythonOCC) -> C-grid layout and sweep (sweep3d_c).
 
-Both sweep about the z axis over a 0..90 deg sector (the 45 deg split of the butterfly); applicable()
-checks that with the result of the ``sweep`` detector. Stage outputs in the workspace are reused.
+Both sweep about the z axis over a 90 deg sector (the 45 deg split of the butterfly) at any position (the start
+angle comes from the ``sweep`` detector); applicable() checks that. A domain that reaches the axis gets the
+butterfly there; a domain away from the axis (an annulus, e.g. with a hub) needs none and is swept block by block.
+Faces are taken from the CAD itself; the roles file is not used. Stage outputs in the workspace are reused.
 """
 
 from __future__ import annotations

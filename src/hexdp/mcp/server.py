@@ -38,7 +38,7 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from hexdp import __version__, registry
-from hexdp.contracts import Context, describe, resolve_params
+from hexdp.contracts import Context, Score, describe, resolve_params
 from hexdp.core.blockstructure import invalid
 from hexdp.core.geometry import PatchRole, RoleSource
 
@@ -57,7 +57,7 @@ File parameters (kind 'path', e.g. wall_cad) may be given relative to the data r
 Only one computation runs at a time: run_strategy and block_op are refused while a job is running.
 Wait for a job with wait_job (blocks up to max_s seconds) instead of polling job_status.
 Resources and backends: call check_environment first. Before the first computing job (run_strategy,
-validate_workflow) ask the user how many CPUs it may use and say why (jobs run minutes to hours on every CPU they
+validate_workflow) use the cpus your task gives; if it gives none, ask the user how many CPUs it may use and say why (jobs run minutes to hours on every CPU they
 get; on a shared machine they slow down other work); pass the answer as cpus in every computing call. If a strategy
 is not applicable because a backend is missing (e.g. AlgoHex), first check whether available methods suffice (sweep,
 polycube, composite building blocks); only then ask the user whether to install it, with the facts from
@@ -339,8 +339,9 @@ def list_plugins(kind: str | None = None) -> dict:
 
 
 @tool
-def detect_features(geo_id: str, detectors: list[str] | None = None) -> dict:
-    """Run detectors (default: all registered) and keep their features for list_strategies / run_strategy."""
+def detect_features(geo_id: str, detectors: list[str] | None = None, verbose: bool = False) -> dict:
+    """Run detectors (default: all registered) and keep their features for list_strategies / run_strategy.
+    Long per-section lists in 'data' are shortened unless verbose=True."""
     s = state()
     entry = s.geo(geo_id)
     names = detectors or registry.names("detectors")
@@ -354,8 +355,13 @@ def detect_features(geo_id: str, detectors: list[str] | None = None) -> dict:
     entry["features"] = feats
     entry["detectors"] = list(names)
     return {"features": [{"kind": f.kind, "confidence": f.confidence, "reasons": f.reasons,
-                          "data": _jsonable({k: v for k, v in f.data.items() if k not in ("rms_rel_facet",)})}
+                          "data": _jsonable({k: (v if verbose or not _long(v) else f"{len(v)} values (verbose=True)")
+                                             for k, v in f.data.items() if k not in ("rms_rel_facet",)})}
                          for f in feats]}
+
+
+def _long(v) -> bool:
+    return isinstance(v, (list, tuple)) and len(v) > 4
 
 
 @tool
@@ -435,8 +441,10 @@ def job_status(job_id: str) -> dict:
         runs = json.loads((d / "runs.json").read_text())
         rows = json.loads((d / "rows.json").read_text())["rows"] if (d / "rows.json").exists() else []
         st["runs_done"], st["runs_total"] = len(rows), len(runs)
-        st["rows"] = [{"run": i, "parameters": r.get("parameters"), "accept": r.get("accept"), "blocks": r.get("blocks"),
-                       "min_sj": r.get("min_sj")} for i, r in enumerate(rows)]
+        st["rows"] = [{"run": i, **{k: r.get(k) for k in ("parameters", "accept", "blocks", "min_sj", "fine_cells",
+                                                         "issues", "time_s", "warnings", "error")}}
+                      for i, r in enumerate(rows)]
+        st["hint"] = "job_result(job_id, run=k) gives the report and a bs_id of run k (evaluate / render / export)"
         if st.get("state") == "running" and len(rows) < len(runs):
             st["running"] = {"run": len(rows), "parameters": runs[len(rows)]}
             subs = sorted((q for q in d.iterdir() if q.is_dir()), key=lambda q: q.stat().st_mtime)
@@ -502,17 +510,29 @@ def job_log(job_id: str, log: str | None = None, tail: int = 40, run: int | None
 
 
 @tool
-def job_result(job_id: str) -> dict:
-    """Report of a finished job and a bs_id of its block structure (for evaluate / render / block_op)."""
+def job_result(job_id: str, run: int | None = None) -> dict:
+    """Report of a finished job and a bs_id of its block structure (for evaluate / render / block_op /
+    export). For a validation job: the table of all runs; with run=k the report and a bs_id of run k.
+    'next_steps' lists the block ops that apply to the result (e.g. block_collapse, which often removes further
+    sheets even when the strategy already collapsed its own layout)."""
     from hexdp.io.blocks_vtk import read_blocks_vtk
 
     s = state()
     d = s.job_dir(job_id)
     rep_file = d / "report.json"
     if not rep_file.exists():
-        return {"job_id": job_id, "state": "running or not started", "hint": "poll job_status"}
+        return {"job_id": job_id, "state": "running or not started", "hint": "wait_job"}
     rep = json.loads(rep_file.read_text())
-    if rep.get("kind") == "batch":
+    if rep.get("kind") == "batch" and run is not None:
+        rows = rep["rows"]
+        if not 0 <= int(run) < len(rows):
+            raise ValueError(f"run {run}: the validation has runs 0..{len(rows) - 1}")
+        ws = rows[int(run)].get("workspace")
+        if not ws or not (Path(ws) / "report.json").exists():
+            raise ValueError(f"run {run} has no report (state {rows[int(run)].get('state')})")
+        rep = json.loads((Path(ws) / "report.json").read_text())
+        rep["parameters"] = rows[int(run)].get("parameters")
+    elif rep.get("kind") == "batch":
         return {"job_id": job_id, **_jsonable({k: rep.get(k) for k in ("state", "workflow", "runs", "accepted", "time_s")}),
                 "rows": [_jsonable({"run": i, **{k: r.get(k) for k in ("parameters", "state", "blocks", "valid", "min_sj",
                                                                      "fine_cells", "issues", "accept", "warnings",
@@ -520,11 +540,14 @@ def job_result(job_id: str) -> dict:
                          for i, r in enumerate(rep["rows"])],
                 "logs": "job_log(job_id, run=k) reads the stage logs of run k"}
     out = {k: rep.get(k) for k in ("state", "strategy", "scores", "timings", "blocks", "outputs", "error", "time_s",
-                                   "warnings")}
+                                   "warnings", "parameters") if k in rep}
     if rep.get("state") == "done":
         vtk = (rep.get("outputs") or {}).get("vtk", [None])[0]
         bs = read_blocks_vtk(vtk) if vtk else None
         if bs is not None:
+            g = str(rep.get("geometry") or "")
+            if g.lower().endswith((".step", ".stp", ".brep")):
+                bs.meta.setdefault("cad", g)            # block ops classify against it
             bid = _new_id("bs")
             geo_id = next((g for g, e in s.geos.items() if e["path"] == rep.get("geometry")), None)
             s.blocks[bid] = {"bs": bs, "geo_id": geo_id, "origin": job_id, "job": job_id, "ops": [], "exports": []}
@@ -533,7 +556,21 @@ def job_result(job_id: str) -> dict:
             out["valid"] = not bad
             if bad:
                 out["invalid_issues"] = dict(collections.Counter(i.kind for i in bad))
+            out["next_steps"] = _next_ops(bs, _geo_of(s.blocks[bid]))
     return {"job_id": job_id, **_jsonable(out)}
+
+
+def _next_ops(bs, geo) -> list[dict]:
+    """Block ops that apply to bs, with their reasons (applicable() of each registered op)."""
+    rows = []
+    for n in registry.names("ops"):
+        try:
+            sc = registry.load("ops", n).applicable(bs, geo)
+        except Exception as e:                          # an op check must not hide the result
+            sc = Score.no(f"applicability check failed: {type(e).__name__}: {e}")
+        if sc.ok:
+            rows.append({"op": n, "score": sc.value, "reasons": sc.reasons})
+    return sorted(rows, key=lambda r: -r["score"])
 
 
 # --------------------------------------------------------------------------------------------- blocks
@@ -679,6 +716,9 @@ def save_workflow(bs_id: str, name: str, placeholders: dict[str, str] | None = N
     wf = build_workflow(case, name=name, ops=entry["ops"], placeholders=placeholders, data_root=s.data, accept=accept,
                         notes=[*job_notes, *(notes or [])], exporters=entry.get("exports", []),
                         origin={"job": entry["job"], "bs_id": bs_id, "geometry": case.get("geometry"),
+                                "chain": " -> ".join([f"job {entry['job']} (strategy)",
+                                                      *[f"block_op {o.get('name', o) if isinstance(o, dict) else o}"
+                                                        for o in entry["ops"]], f"{bs_id} (saved)"]),
                                 "blocks": summ.get("blocks"), "min_sj": summ.get("min_sj_fine")})
     f.parent.mkdir(parents=True, exist_ok=True)
     dump_workflow(wf, f)

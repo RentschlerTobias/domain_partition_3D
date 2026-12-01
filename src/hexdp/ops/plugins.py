@@ -36,7 +36,10 @@ class BlockCollapseOp:
             return Score.no("needs the fine block grids (a filled block structure)", missing=("fine grids",))
         if not (getattr(geo, "exact", False) or bs.meta.get("cad")):
             return Score.no("classifies against exact CAD faces", missing=("CAD geometry",))
-        return Score(0.6, [f"{bs.n_blocks} blocks with fine grids; CAD available for the guards"])
+        n_sheets = len(bs.sheets())
+        return Score(0.6, [f"{bs.n_blocks} blocks in {n_sheets} sheets with fine grids; CAD available for the guards",
+                           "tries to remove whole sheets (each removes its blocks) while every CAD face, curve and "
+                           "point keeps its blocks; how many go is known only after the run (minutes)"])
 
     def apply(self, bs, geo, params, ctx):
         ws = ctx.workspace

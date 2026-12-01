@@ -71,9 +71,14 @@ class TurboPassageStrategy:
         "wake_grading": ParamSpec(False, "c5: the blade-normal grading fades out along the wake cut"),
         "outer_side": ParamSpec("blend", "c5: outer side nodes blend (blade mu and uniform) or follow (the mu of the "
                                 "blade nodes they face, shifted to reach the inlet corner)", choices=("blend", "follow")),
-        "layouts": ParamSpec("custom", "comma list of c5 layouts tried in order until one passes the gate: custom "
-                             "(the options above) or a preset of LAYOUTS"),
-        "gate_sj": ParamSpec(0.05, "gate for the layout choice: min scaled Jacobian of the fine cells", lower=0),
+        "layouts": ParamSpec("custom", "comma list of c5 layouts tried in order until one passes the gate, e.g. "
+                             "'custom,camber,periodic': custom = the options above; presets: main (= the defaults), "
+                             "periodic (cut periodic, wake_grading, outer_side follow, n_te 32), periodic16 (the "
+                             "same with n_te 16), camber (te_point camber, cut blend, wake_grading, outer_side follow, "
+                             "n_te 32)"),
+        "gate_sj": ParamSpec(0.05, "gate for the layout choice: min scaled Jacobian of the fine cells; when no layout "
+                             "passes, the best one is returned with a warning (job_result 'warnings'), not an error",
+                             lower=0),
         "c5": ParamSpec("", "options of the c5 layout as JSON or a dict (layout2d.build_c5), e.g. "
                             "{\"cut\": \"periodic\", \"outer_uniform\": 0, \"wake_grading\": true}; empty: defaults"),
     }
@@ -84,10 +89,20 @@ class TurboPassageStrategy:
         if geo.source is not Source.CAD or not geo.path:
             return Score.no("needs the passage as CAD (BREP/STEP) for exact face evaluation", missing=("cad",))
         try:
-            from hexdp.strategies.turbo.passage import Cad, identify_roles
+            from hexdp.io import roles_file
+            from hexdp.strategies.turbo.passage import Cad, identify_roles, read_roles
 
             with Cad(geo.path) as cad:
-                roles, notes = identify_roles(cad)
+                rf = roles_file.resolve(geo.path)
+                if rf is not None:
+                    roles = {k: v for k, v in read_roles(rf, cad.faces).items() if v}
+                    need = {"hub", "shroud", "inlet", "outlet", "periodic_a", "periodic_b", "blade"}
+                    if not need <= set(roles):
+                        return Score.no(f"not a periodic blade passage: {rf.name} names no "
+                                        f"{', '.join(sorted(need - set(roles)))}")
+                    notes = [f"roles from {rf.name}"]
+                else:
+                    roles, notes = identify_roles(cad)
         except Exception as exc:  # noqa: BLE001 - the reason goes to the score
             return Score.no(f"not a periodic blade passage: {exc}")
         return Score(0.9, ["closed periodic blade passage: " + ", ".join(f"{k}={v}" for k, v in roles.items())] + notes)
@@ -134,6 +149,11 @@ class TurboPassageStrategy:
             raise RuntimeError(f"turbo_passage: no layout built: {tries}")
         _, bs, info = best
         info["layout_tries"] = tries
+        if not best[0][0] or best[0][2] < params["gate_sj"]:
+            bs.meta.setdefault("warnings", []).append(
+                f"turbo_passage: no layout passed the gate (0 inverted, min sJ >= {params['gate_sj']}); best "
+                f"returned: layout {info['layout']}, min sJ {best[0][2]:.4f}, {-best[0][1]} inverted - try other "
+                "c5 options or presets via 'layouts'")
         bs.meta["turbo"] = info
         (ctx.workspace / "turbo_passage.json").write_text(json.dumps(info, indent=1, default=float))
         ctx.decide("turbo_passage", f"{info['blocks']} blocks ({params['topology']}, layout {info['layout']})",

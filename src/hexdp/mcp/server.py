@@ -454,7 +454,8 @@ def wait_job(job_id: str, max_s: float = 600) -> dict:
 
 @tool
 def job_log(job_id: str, log: str | None = None, tail: int = 40, run: int | None = None) -> dict:
-    """Tail of a job log (default: the most recent one); lists the available logs. For a validate_workflow job,
+    """Tail of a job log (default: the most recent stage log, else run.out); lists the available logs (stage logs,
+    run.out = the job's stdout/stderr incl. warnings, report.json). For a validate_workflow job,
     run=k (0-based, the order of its runs) reads the logs of that run's own workspace (the strategy's stage logs,
     e.g. beam.log)."""
     d = state().job_dir(job_id)
@@ -469,7 +470,9 @@ def job_log(job_id: str, log: str | None = None, tail: int = 40, run: int | None
         d = ws
     logs = sorted((p for p in d.rglob("*.log")), key=lambda p: p.stat().st_mtime)
     fallback = d / ("report.json" if run is not None else "run.out")      # a run without stage logs: its report
-    pick = d / log if log else (logs[-1] if logs else fallback)
+    logs += [p for p in (d / "run.out", d / "report.json") if p.exists() and p not in logs]
+    stage = [p for p in logs if p.suffix == ".log"]
+    pick = d / log if log else (stage[-1] if stage else fallback)
     text = pick.read_text(errors="replace").splitlines()[-tail:] if pick.exists() else []
     return {"workspace": str(d), "logs": [str(p.relative_to(d)) for p in logs],
             "log": str(pick.relative_to(d)) if pick.is_relative_to(d) else pick.name, "lines": text}
@@ -489,10 +492,12 @@ def job_result(job_id: str) -> dict:
     if rep.get("kind") == "batch":
         return {"job_id": job_id, **_jsonable({k: rep.get(k) for k in ("state", "workflow", "runs", "accepted", "time_s")}),
                 "rows": [_jsonable({"run": i, **{k: r.get(k) for k in ("parameters", "state", "blocks", "valid", "min_sj",
-                                                                     "issues", "accept", "time_s", "error", "workspace")}})
+                                                                     "fine_cells", "issues", "accept", "warnings",
+                                                                     "time_s", "error", "workspace")}})
                          for i, r in enumerate(rep["rows"])],
                 "logs": "job_log(job_id, run=k) reads the stage logs of run k"}
-    out = {k: rep.get(k) for k in ("state", "strategy", "scores", "timings", "blocks", "outputs", "error", "time_s")}
+    out = {k: rep.get(k) for k in ("state", "strategy", "scores", "timings", "blocks", "outputs", "error", "time_s",
+                                   "warnings")}
     if rep.get("state") == "done":
         vtk = (rep.get("outputs") or {}).get("vtk", [None])[0]
         bs = read_blocks_vtk(vtk) if vtk else None
@@ -514,7 +519,10 @@ def evaluate(bs_id: str, max_issues: int = 20) -> dict:
     """Validity, block-structure summary (blocks, cells, min scaled Jacobian, sheets) and the first issues.
     Invalid: inverted cells, a face shared by more than two blocks, hanging vertices, sheet count
     mismatches, degenerate blocks, a boundary whose topology differs from the geometry's (a hole or a
-    missing block; checked when the geometry boundary is closed). A t_junction (1:n block layout over a conforming fine mesh) is a warning."""
+    missing block; checked when the geometry boundary is closed). A t_junction (1:n block layout over a conforming fine mesh) is a warning.
+    min_sj_fine judges the mesh; min_sj_coarse is the scaled Jacobian of each block taken as one straight-edged hex
+    from its 8 corners (only a hint: curved blocks, e.g. a C-grid around a blade, have negative values there while
+    their fine cells are valid)."""
     entry = state().bs(bs_id)
     bs, geo = entry["bs"], _geo_of(entry)
     issues = bs.check(geo=geo)

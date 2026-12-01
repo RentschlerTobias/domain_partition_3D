@@ -62,6 +62,8 @@ def build_workflow(case: dict, *, name: str, ops=(), placeholders: dict | None =
     wf["exporters"] = ex + [e for e in exporters if e not in ex]
     wf["reuse"] = [r if isinstance(r, dict) else {"path": r, "optional": True} for r in case.get("reuse") or []]
     wf["accept"] = dict(accept) if accept is not None else {"valid": True}
+    if isinstance(wf.get("resources"), dict):        # the CPU list is the machine's, not the family's: the runner
+        wf["resources"] = {k: v for k, v in wf["resources"].items() if k != "cpu_list"}  # (validate, datagen) sets it
     pairs = []
     if data_root is not None:
         pairs.append((str(Path(data_root).resolve()), "${HEXDP_DATA}"))

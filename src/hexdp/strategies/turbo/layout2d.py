@@ -786,9 +786,11 @@ def build_c5(layer: Layer, cnt: Counts, *, c_le=0.04, w_curv=3.0, bl_first=0.0, 
     def te_cluster(a, at_end):
         # finer blade nodes towards the trailing edge (a sharp TE has curvature at one point only, so the
         # curvature weighting does not refine its neighbourhood)
+        if te_d <= 0:                       # no clustering (and no 0/0 in the tanh below)
+            return a
         x = (a - a[0]) / (a[-1] - a[0])
         y = np.tanh(te_d * x) / np.tanh(te_d) if at_end else 1 - np.tanh(te_d * (1 - x)) / np.tanh(te_d)
-        return a[0] + y * (a[-1] - a[0]) if te_d > 0 else a
+        return a[0] + y * (a[-1] - a[0])
     b_low = te_cluster(blade_distribution(loop, a_ll, a_te, cnt.n_side, w_curv), True)[::-1]   # TE .. ll
     b_le = blade_distribution(loop, a_ul - L, a_ll, cnt.n_le, w_curv)[::-1]         # ll .. ul (through LE)
     b_up = te_cluster(blade_distribution(loop, a_te, a_ul, cnt.n_side, w_curv), False)[::-1]  # ul .. TE

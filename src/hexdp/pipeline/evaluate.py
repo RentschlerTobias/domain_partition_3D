@@ -28,6 +28,8 @@ def row(report: dict) -> dict:
         "accept": "-" if "accepted" not in report else ("ok" if report["accepted"] else
                                                         "FAIL " + ",".join(k for k, v in report["accept"].items() if not v["ok"])),
         "error": report.get("error"),
+        "fine_cells": b.get("fine_cells"),
+        "warnings": report.get("warnings") or [],
     }
 
 

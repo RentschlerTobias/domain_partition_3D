@@ -94,3 +94,25 @@ class DtooRotor:
         else:
             ctx.decide("dtoo_rotor", "reuse rotor.npz", [str(f)])
         return rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"])
+
+
+class NpzRotor:
+    """Bladed rotor input from a surface file (rotor_surfaces.npz, e.g. written by axmach's solid export): hub radius,
+    hub ring length, blade count and the fillet + blade patches, in the format of dtoo_rotor's rotor.npz."""
+
+    name = "rotor_npz"
+    params = {
+        "surfaces": ParamSpec("", "the surface file; empty: rotor_surfaces.npz next to the case geometry", kind="path"),
+        "fillet": ParamSpec(True, "keep the blade fillet (off: blade root extended radially to the hub)"),
+        "blades": ParamSpec(0, "blades in the solid: 0 = all of the file (nb)", lower=0),
+    }
+
+    def run(self, inputs, params, ctx):
+        from pathlib import Path
+
+        geo = inputs["geometry"]
+        f = Path(params["surfaces"]) if params["surfaces"] else Path(geo.path).with_name("rotor_surfaces.npz")
+        if not f.exists():
+            raise FileNotFoundError(f"rotor_npz: no surface file {f}")
+        ctx.decide("rotor_npz", f"surfaces {f.name}", [str(f)])
+        return rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"])

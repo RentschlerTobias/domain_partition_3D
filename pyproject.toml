@@ -62,6 +62,7 @@ turbo_foam = "hexdp.strategies.turbo.plugin:TurboFoamExporter"
 
 [project.entry-points."hexdp.blocks"]
 dtoo_rotor = "hexdp.blocks.rotor:DtooRotor"
+rotor_npz = "hexdp.blocks.rotor:NpzRotor"
 band_layout = "hexdp.blocks.band:BandLayout"
 revolve_fill = "hexdp.blocks.revolve:RevolveFill"
 section_sweep = "hexdp.blocks.sweep:SectionSweep"

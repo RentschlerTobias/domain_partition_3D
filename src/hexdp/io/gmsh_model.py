@@ -116,6 +116,9 @@ def _mesh_surfaces(gmsh, mesh_size):
     gmsh.option.setNumber("Mesh.MeshSizeMax", h)
     gmsh.option.setNumber("Mesh.MeshSizeMin", h / 20)
     gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
+    # no automatic switch to MeshAdapt when a face fails: MeshAdapt can run for hours on a fine curvature-sized
+    # B-spline face (axmach runner solid blade, 2026-12-02); a face left empty is meshed again below
+    gmsh.option.setNumber("Mesh.AlgorithmSwitchOnFailure", 0)
     gmsh.model.mesh.generate(2)
     if _empty_surfaces(gmsh):
         # curvature-based sizes can leave a face unmeshed (radMer runner periodic face: "No elements in surface",

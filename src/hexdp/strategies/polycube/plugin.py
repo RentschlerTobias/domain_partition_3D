@@ -245,6 +245,8 @@ class PolycubeStrategy:
                         "--max-hausdorff-rel", params["max_hausdorff_rel"],
                         "--hausdorff-ceiling", params["hausdorff_ceiling"]],
                        "beam.log")
+        ctx.step("polycube", "hexes", files=[ws / "hexes.vtk"],
+                 note="hex mesh of the polycube map (HexEx), before the beam collapse into blocks")
         bs = read_blocks_vtk(ws / "blocks.vtk")
         bs.meta["source"] = str(ws / "blocks.vtk")
         bs.meta["tet_vtk"] = str(ws / "tet.vtk")      # the exporters need the surface (curved edges)

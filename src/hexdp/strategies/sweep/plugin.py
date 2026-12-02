@@ -120,6 +120,7 @@ class SweepStrategy:
         if not out.exists():
             run_module(ctx, "hexdp.strategies.sweep.sweep3d", [params["h2d"], params["a_core"], "--dir", ctx.workspace],
                        "sweep3d.log")
+        sweep_steps(ctx, "sweep", ctx.workspace)
         if phi0:
             import json
             fr = ctx.workspace / "sections" / "frame.json"
@@ -167,6 +168,21 @@ class CGridStrategy:
             run_module(ctx, "hexdp.strategies.cgrid.sweep3d_c",
                        [params["h2d"], params["a_core"], "--cgrid-dir", cg, "--sweep-dir", ctx.workspace,
                         "--workers", params["workers"]], "sweep3d_c.log", cwd=cg)
+        sweep_steps(ctx, "cgrid", cg)
         bs = read_blocks_vtk(out)
         bs.meta["cad"] = geo.path
         return bs
+
+
+def sweep_steps(ctx, method, d):
+    """The steps of a sweep for a step-by-step view: the 2D block layouts of the meridional sections, then the
+    swept blocks with straight edges (before the TFI that bends them onto the CAD)."""
+    from pathlib import Path
+
+    d = Path(d)
+    lay = sorted(d.glob("layout2d*_phi*.vtk"))
+    if lay:
+        ctx.step(method, "layout2d", files=lay, note="2D block layout of the meridional sections (one file per angle)")
+    if (d / "sweep_noTFI_blocks.vtk").exists():
+        ctx.step(method, "swept", files=[d / "sweep_noTFI_blocks.vtk", d / "sweep_block_edges.vtk"],
+                 note="blocks swept about the axis, before the TFI onto the CAD")

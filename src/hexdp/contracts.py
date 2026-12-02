@@ -83,8 +83,10 @@ class Context:
     cores: int = 1
     timeout_s: float | None = None
     cpu_list: str | None = None        # taskset CPU list for subprocesses, e.g. "0-7"
+    save_stages: str = "off"           # "blocks": every step goes to stages/ (blocks JSON + coarse VTK); "off"
     decisions: list[Decision] = field(default_factory=list)
     started: float = field(default_factory=time.monotonic)
+    steps: list[dict] = field(default_factory=list)
 
     def __post_init__(self):
         self.workspace = Path(self.workspace)
@@ -103,6 +105,54 @@ class Context:
 
     def decide(self, stage: str, choice: str, reasons, alternatives: dict[str, float] | None = None) -> None:
         self.decisions.append(Decision(stage, choice, list(reasons), dict(alternatives or {})))
+
+    def step(self, method: str, label: str, blocks: BlockStructure | None = None, files=(), note: str = "",
+             quads: tuple | None = None) -> None:
+        """Record one step of the workflow for a step-by-step view (only with save_stages = "blocks").
+
+        Writes below ``stages/`` with a running number NN: ``NN_<method>_<label>.json`` (the block structure) and
+        ``NN_<method>_<label>.vtk`` (coarse blocks + curved edges) when ``blocks`` is given; ``quads`` =
+        (points, quads[, block ids]) a 2D layout as VTK; ``files``: existing files of the method (e.g. its own VTKs
+        of a section layout), linked (or copied) as ``NN_<method>_<label>__<name>``. ``stages/index.json`` lists the
+        steps in order. A failure here never stops the run (it becomes a decision note)."""
+        if self.save_stages in ("off", "", None):
+            return
+        import shutil
+
+        try:
+            d = self.path("stages", "index.json").parent
+            n = len(self.steps) + 1
+            stem = f"{n:02d}_{method}_{label}".replace("/", "_").replace(" ", "_")
+            rec = {"n": n, "method": method, "label": label, "note": note, "files": []}
+            if blocks is not None:
+                from hexdp.io.stage_vtk import write_coarse_vtk
+
+                blocks.save(d / f"{stem}.json")
+                write_coarse_vtk(blocks, d / f"{stem}.vtk", f"{method} {label}")
+                rec["files"] += [f"{stem}.json", f"{stem}.vtk"]
+                rec["blocks"] = int(blocks.n_blocks)
+            if quads is not None:
+                from hexdp.io.stage_vtk import write_quads_vtk
+
+                write_quads_vtk(quads[0], quads[1], d / f"{stem}.vtk", quads[2] if len(quads) > 2 else None,
+                                f"{method} {label}")
+                rec["files"].append(f"{stem}.vtk")
+            for src in files:
+                src = Path(src)
+                if not src.exists():
+                    continue
+                dst = d / f"{stem}__{src.name}"
+                if dst.exists():
+                    dst.unlink()
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
+                rec["files"].append(dst.name)
+            self.steps.append(rec)
+            (d / "index.json").write_text(json.dumps(self.steps, indent=1))
+        except Exception as exc:  # noqa: BLE001 - a view must never break the run
+            self.decide("stages", f"step {method} {label} not saved", [f"{type(exc).__name__}: {exc}"])
 
     def save_decisions(self, name: str = "decisions.json") -> Path:
         p = self.path(name)

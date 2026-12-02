@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
+
 from hexdp.contracts import ParamSpec, Score
 
 TOPOLOGIES = ("c5", "o4w", "o4", "h6")
@@ -150,6 +152,15 @@ class TurboPassageStrategy:
             raise RuntimeError(f"turbo_passage: no layout built: {tries}")
         _, bs, info = best
         info["layout_tries"] = tries
+        for name, (X, blocks) in info.pop("_layers", {}).items():      # the chosen layout only
+            Q, ids = [], []
+            for b, (_, I) in enumerate(blocks):
+                q = np.stack([I[:-1, :-1], I[1:, :-1], I[1:, 1:], I[:-1, 1:]], -1).reshape(-1, 4)
+                Q.append(q)
+                ids.append(np.full(len(q), b))
+            ctx.step("turbo_passage", f"layer2d_{name}", quads=(X, np.vstack(Q), np.concatenate(ids)),
+                     note=f"2D block layout of the {name} layer (layout {info['layout']}), the same for every layer; "
+                          "the 3D blocks stack these layers from hub to shroud")
         if not best[0][0] or best[0][2] < params["gate_sj"]:
             bs.meta.setdefault("warnings", []).append(
                 f"turbo_passage: no layout passed the gate (0 inverted, min sJ >= {params['gate_sj']}); best "

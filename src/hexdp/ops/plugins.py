@@ -70,6 +70,12 @@ class BlockCollapseOp:
                         f"block_collapse: no admissible collapse{why}; the block structure is unchanged "
                         f"({bs.n_blocks} blocks)"]}
             return res
+        h = float(params["h"])
+        ctx.step("block_collapse", "baseline", files=[out / f"baseline_h{h}_coarse.vtk", out / f"baseline_h{h}_block_edges.vtk"],
+                 note="the input re-filled by the collapse pipeline (no collapse yet)")
+        for k, f in enumerate(sorted(out.glob(f"path*_h{h}_coarse.vtk"), key=lambda p: int(p.name[4:].split("_")[0])), 1):
+            ctx.step("block_collapse", f"collapse{k}", files=[f, f.with_name(f.name.replace("_coarse", "_block_edges"))],
+                     note=f"after sheet collapse {k} of the chosen path")
         res = read_blocks_vtk(best)
         res.meta.update({k: v for k, v in bs.meta.items() if k not in ("source", "block_field")})
         res.meta["source"] = str(best)

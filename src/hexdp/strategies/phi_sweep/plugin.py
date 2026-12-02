@@ -163,6 +163,9 @@ class PhiSweepStrategy:
                        [params["h2d"], params["a_core"], "--cgrid-dir", ws / "cgrid", "--sweep-dir", ws,
                         "--workers", params["workers"]], "sweep3d_c.log", cwd=ws / "cgrid",
                        env={"HEXDP_CG_BLUNT": str(params["blunt"])})
+        from hexdp.strategies.sweep.plugin import sweep_steps
+
+        sweep_steps(ctx, "phi_sweep", ws / "cgrid")
         bs = read_blocks_vtk(out)
         bs.meta["cad"] = str(step)
         bs.meta["roles"] = str(rp)

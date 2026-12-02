@@ -1028,6 +1028,7 @@ def main():
                         sig = frozenset(frozenset(c) for c in child["c8s"])
                         if sig not in seen and (sig not in bestvar or ev["min_sj"] > bestvar[sig][0]["min_sj"]):
                             child["path"] = st["path"] + [dict(sheet_origin=d["origin"], variant=var)]
+                            child["_parent"], child["_ev"] = st, ev          # the chosen path's states (stages)
                             bestvar[sig] = (ev, child)
                 records.append(rec)
                 say(f"[d{depth + 1} parent {len(st['c8s'])}bl] sheet {i}/{var} ({d['n']} bl, {d['kinds']}, az {d['azimuthal_frac']:.2f}): "
@@ -1052,6 +1053,12 @@ def main():
     write_state(f"{a.out}/baseline_h{a.h}", st1, base, cad)
     if best[1] is not st1:
         write_state(f"{a.out}/best_h{a.h}", best[1], best[0], cad)
+        chain, c = [], best[1].get("_parent")          # the states between the input and the best one, in order
+        while c is not None and c is not st1:
+            chain.append(c)
+            c = c.get("_parent")
+        for k, c in enumerate(reversed(chain), 1):
+            write_state(f"{a.out}/path{k}_h{a.h}", c, c.get("_ev"), cad, tfi=False)
     say(f"[done] best {best[0]['blocks']} blocks via {len(best[1]['path'])} collapses; {time.time() - T0:.0f}s")
 
 
@@ -1065,7 +1072,7 @@ def face_table(st):
     return out
 
 
-def write_state(prefix, st, ev, cad):
+def write_state(prefix, st, ev, cad, tfi=True):
     pts, H, bl, sj = [], [], [], []
     off = 0
     for bi, X in enumerate(st["X"]):
@@ -1075,8 +1082,9 @@ def write_state(prefix, st, ev, cad):
              idx[:-1, :-1, 1:], idx[1:, :-1, 1:], idx[1:, 1:, 1:], idx[:-1, 1:, 1:]]
         H.append(np.stack([x.ravel() for x in c], 1)); pts.append(X.reshape(-1, 3)); off += idx.size
         bl += [bi] * (n1 * n2 * n3); sj.append(hex_sj(X).ravel())
-    write_hex_vtk(prefix + "_tfi.vtk", np.vstack(pts), np.vstack(H),
-                  [("block", np.array(bl)), ("origin", np.array([st["origin"][b] for b in bl])), ("sJ", np.concatenate(sj))])
+    if tfi:
+        write_hex_vtk(prefix + "_tfi.vtk", np.vstack(pts), np.vstack(H),
+                      [("block", np.array(bl)), ("origin", np.array([st["origin"][b] for b in bl])), ("sJ", np.concatenate(sj))])
     lines, lid = [], []
     for bi, (X, c8) in enumerate(zip(st["X"], st["c8s"])):
         C = corner_cube(c8)

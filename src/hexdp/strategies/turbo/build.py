@@ -83,6 +83,9 @@ def build_passage(path, roles=None, prm: TurboParams | None = None, log=None) ->
             P3.append(_layer_points(cad, ps, bg, pg, L, m, a_is_up, prm.project_walls, roles))
         P = np.vstack(P3)
         info["t_points_s"] = round(time.time() - t0, 2)
+        # the 2D layer meshes at hub, mid span and shroud (in 3D), for a step-by-step view; not JSON (popped)
+        info["_layers"] = {name: (P3[k], meshes[k].blocks)
+                           for name, k in (("hub", 0), ("mid", len(meshes) // 2), ("shroud", len(meshes) - 1))}
         nk = len(s_lev) - 1
         grids, names = [], []
         for name, I in meshes[0].blocks:

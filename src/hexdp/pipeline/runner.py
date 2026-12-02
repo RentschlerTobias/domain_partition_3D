@@ -124,7 +124,7 @@ def run_case(case: Case, fresh: bool = False) -> dict:
                 raise ValueError(f"roles: no surface with tag or name '{key}'")
             geo.set_role(tags, PatchRole(role), RoleSource.MANUAL)
         report["geometry_summary"] = geo.summary()
-        ctx = Context(ws, cores=case.cores, timeout_s=case.timeout_s, cpu_list=case.cpu_list)
+        ctx = Context(ws, cores=case.cores, timeout_s=case.timeout_s, cpu_list=case.cpu_list, save_stages=case.save_stages)
         _write(ws / "case.json", {"case": case.name, "geometry": str(case.geometry), "parameters": case.parameters})
         strategies = (_stages("strategies", case.strategies) if case.strategies
                       else [Stage(registry.load("strategies", n)) for n in registry.names("strategies")])

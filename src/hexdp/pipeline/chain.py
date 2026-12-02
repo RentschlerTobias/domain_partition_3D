@@ -74,6 +74,7 @@ def run_chain(geo: Geometry, ctx: Context, *, detectors=(), strategies, ops=(), 
     feats = timed("detect", detect, geo, list(detectors), ctx)
     st, scores = choose_strategy(geo, feats, list(strategies), ctx)
     bs = timed(f"strategy:{st.plugin.name}", st.plugin.run, geo, feats, resolve_params(st.plugin.params, st.params), ctx)
+    ctx.step(st.plugin.name, "result", bs, note=f"{bs.n_blocks} blocks")
     for op in ops:
         sc = op.plugin.applicable(bs, geo)
         if not sc.ok:
@@ -82,6 +83,7 @@ def run_chain(geo: Geometry, ctx: Context, *, detectors=(), strategies, ops=(), 
         n0 = bs.n_blocks
         bs = timed(f"op:{op.plugin.name}", op.plugin.apply, bs, geo, resolve_params(op.plugin.params, op.params), ctx)
         ctx.decide("op", op.plugin.name, sc.reasons + [f"{n0} -> {bs.n_blocks} blocks"])
+        ctx.step(op.plugin.name, "result", bs, note=f"{n0} -> {bs.n_blocks} blocks")
     if discretiser is not None:
         bs = timed(f"discretise:{discretiser.plugin.name}", discretiser.plugin.apply, bs, geo,
                    resolve_params(discretiser.plugin.params, discretiser.params), ctx)

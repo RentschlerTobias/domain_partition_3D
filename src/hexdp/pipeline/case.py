@@ -41,7 +41,7 @@ from pathlib import Path
 import yaml
 
 KEYS = {"name", "geometry", "mesh_size", "roles", "detectors", "strategy", "params", "ops", "discretiser",
-        "filler", "exporters", "reuse", "resources", "workspace", "reference", "description",
+        "filler", "exporters", "reuse", "resources", "workspace", "reference", "description", "save_stages",
         "parameters", "accept", "origin", "notes",
         "family"}   # family: dataset recipe of hexdp.datagen (sampler, geometry stage, gate, recovery); ignored here
 
@@ -74,6 +74,7 @@ class Case:
     reference: dict = field(default_factory=dict)
     parameters: dict = field(default_factory=dict)      # the values used (workflows)
     accept: dict = field(default_factory=dict)
+    save_stages: str = "blocks"      # every step of the chain to <workspace>/stages ("blocks") or not ("off")
 
 
 class CaseError(ValueError):
@@ -203,6 +204,7 @@ def parse(data: dict, base: Path, path: Path | None = None, overrides: dict | No
         reference=dict(data.get("reference") or {}),
         parameters=values,
         accept=dict(data.get("accept") or {}),
+        save_stages=str(data.get("save_stages", "blocks")),
     )
     if not case.geometry.exists():
         raise CaseError(f"geometry not found: {case.geometry}")

@@ -68,8 +68,10 @@ class GateBlockOptOp:
             p = dict(RECOVERY, time_limit=params["time_limit"], stop_sj=params["stop_sj"])
             names = bs.meta.get("surface_names") or {}
             path = str(getattr(geo, "path", "") or "")
-            if params["cad_surfaces"] and names and path.lower().endswith((".step", ".stp", ".brep")):
-                # block_opt's reference surfaces = the CAD faces themselves (else the start boundary, against
+            if (params["cad_surfaces"] and names and not bs.meta.get("reference_surfaces")
+                    and path.lower().endswith((".step", ".stp", ".brep"))):
+                # block_opt's reference surfaces = the CAD faces themselves (the surface tags are CAD face tags;
+                # a strategy that names its own reference surfaces, e.g. composite, is left to block_opt; else the start boundary, against
                 # which every tangential node move on a curved wall counts as a Hausdorff growth)
                 from hexdp.opt.surfaces import write_cad_npz
                 write_cad_npz(path, list(names), ctx.workspace / "cad_surfaces.npz", params["cad_size_rel"])

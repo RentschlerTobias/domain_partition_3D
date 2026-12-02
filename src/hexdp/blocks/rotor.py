@@ -93,7 +93,7 @@ class DtooRotor:
                        env={"OSLO_LOCK_PATH": "/tmp", "FOAM_SIGFPE": "0"})
         else:
             ctx.decide("dtoo_rotor", "reuse rotor.npz", [str(f)])
-        return rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"])
+        return {**rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"]), "surfaces_file": str(f)}
 
 
 class NpzRotor:
@@ -115,4 +115,4 @@ class NpzRotor:
         if not f.exists():
             raise FileNotFoundError(f"rotor_npz: no surface file {f}")
         ctx.decide("rotor_npz", f"surfaces {f.name}", [str(f)])
-        return rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"])
+        return {**rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"]), "surfaces_file": str(f)}

@@ -62,6 +62,9 @@ class CompositeStrategy:
         if not parts:
             raise ValueError("composite: no step produced a part")
         bs, info = compose(parts)
+        files = [r["surfaces_file"] for r in results.values() if isinstance(r, dict) and r.get("surfaces_file")]
+        if files:            # the exact surfaces the parts were built on: block_opt's reference (opt.surfaces.auto)
+            bs.meta["reference_surfaces"] = files[0]
         if params.get("untangle"):
             from hexdp.blocks.untangle import untangle_structure
             t = time.time()

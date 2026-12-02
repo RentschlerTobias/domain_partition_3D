@@ -133,6 +133,11 @@ def auto(bs, workspace=None) -> tuple[dict, str]:
     """Reference surfaces found for bs: the dtoo_rotor sampling in the workspace if there is one.
     Returns ({tag: (A, B, C)}, description)."""
     names = bs.meta.get("surface_names") or {}
+    ref = bs.meta.get("reference_surfaces")
+    if ref and names and Path(ref).exists():          # the rotor surfaces the strategy built on (composite)
+        tris = from_rotor_npz(ref, names)
+        if tris:
+            return tris, f"rotor surfaces {ref} for tags {sorted(tris)}"
     md = bs.meta.get("machine_dir")
     if md and names:
         P = np.asarray(bs.fine_points if bs.fine_points is not None else bs.points)

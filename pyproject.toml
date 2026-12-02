@@ -66,6 +66,7 @@ rotor_npz = "hexdp.blocks.rotor:NpzRotor"
 band_layout = "hexdp.blocks.band:BandLayout"
 revolve_fill = "hexdp.blocks.revolve:RevolveFill"
 section_sweep = "hexdp.blocks.sweep:SectionSweep"
+ogrid_runner = "hexdp.blocks.ogrid_rotor:OgridRunner"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -11,7 +11,7 @@ workflow lists as ``steps``:
             - {id: blades, use: section_sweep, from: [hub_surface, rotor], params: {h: 0.04}}
 
 Every step gets the results of the steps named in ``from`` (and ``geometry``, the case geometry) and returns a
-result; the results that are parts (hexdp.blocks.Part) are composed into one conforming block structure (coincident
+result; the results that are parts (hexdp.blocks.Part, or a list of parts) are composed into one conforming block structure (coincident
 fine nodes merged), boundary faces named by their parts.
 """
 
@@ -54,10 +54,11 @@ class CompositeStrategy:
             t = time.time()
             out = plugin.run(inputs, resolve_params(plugin.params, st.get("params")), ctx)
             results[sid] = out
-            if isinstance(out, Part):
-                parts.append(out)
+            new = [out] if isinstance(out, Part) else (
+                list(out) if isinstance(out, (list, tuple)) and out and all(isinstance(p, Part) for p in out) else [])
+            parts += new
             log.append({"id": sid, "use": use, "time_s": round(time.time() - t, 2),
-                        **({"part": out.info} if isinstance(out, Part) else {})})
+                        **({"part": new[0].info if len(new) == 1 else {"parts": len(new)}} if new else {})})
             ctx.decide("composite", f"{sid} ({use})", [json.dumps(log[-1], default=float)])
         if not parts:
             raise ValueError("composite: no step produced a part")

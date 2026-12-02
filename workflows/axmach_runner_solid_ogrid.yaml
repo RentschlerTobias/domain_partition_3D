@@ -1,0 +1,20 @@
+# hexdp workflow: SOLID of an axmach runner (blades with root fillet on a hub ring, free tip) for a modal analysis,
+# O-grid blocking (building block ogrid_runner): per blade an O-grid section (4 O-blocks + core) swept from the
+# fillet row at 45 deg to the tip, the same section continued radially down to the bore ("stem"), and a hub O-grid
+# between the fillet and the sector boundary (ring ends + periodic lines). 14 blocks per sector.
+# Input: the axmach solid folder (rotor.step) and the rotor surfaces (rotor_surfaces.npz, axmach
+# export.write_rotor_surfaces, with hub_zr for a non-cylindrical hub).
+#   hexdp run axmach_runner_solid_ogrid.yaml --set solid=<dir with rotor.step> --set surfaces=<rotor_surfaces.npz>
+#   --set sectors=1: one periodic sector (faces periodic_a / periodic_b); sectors=0: the full rotor
+parameters: {solid: null, surfaces: null, h: "0.06", sectors: "0", tag: rotor}
+name: axmach_runner_solid_ogrid_${tag}
+geometry: ${solid}/rotor.step
+strategy:
+  - name: composite
+    params:
+      steps:
+        - {id: rotor, use: rotor_npz, params: {surfaces: "${surfaces}"}}
+        - {id: solid, use: ogrid_runner, from: [rotor], params: {h: "${h}", sectors: "${sectors}"}}
+exporters: [vtk, msh]
+resources: {cores: 1, timeout_s: 900}
+accept: {valid: true, min_sj: 0.05}

@@ -442,7 +442,7 @@ def job_status(job_id: str) -> dict:
         rows = json.loads((d / "rows.json").read_text())["rows"] if (d / "rows.json").exists() else []
         st["runs_done"], st["runs_total"] = len(rows), len(runs)
         st["rows"] = [{"run": i, **{k: r.get(k) for k in ("parameters", "accept", "blocks", "min_sj", "fine_cells",
-                                                         "issues", "time_s", "warnings", "error")}}
+                                                         "issues", "stages", "time_s", "warnings", "error")}}
                       for i, r in enumerate(rows)]
         st["hint"] = "job_result(job_id, run=k) gives the report and a bs_id of run k (evaluate / render / export)"
         if st.get("state") == "running" and len(rows) < len(runs):
@@ -536,11 +536,11 @@ def job_result(job_id: str, run: int | None = None) -> dict:
         return {"job_id": job_id, **_jsonable({k: rep.get(k) for k in ("state", "workflow", "runs", "accepted", "time_s")}),
                 "rows": [_jsonable({"run": i, **{k: r.get(k) for k in ("parameters", "state", "blocks", "valid", "min_sj",
                                                                      "fine_cells", "issues", "accept", "warnings",
-                                                                     "time_s", "error", "workspace")}})
+                                                                     "stages", "time_s", "error", "workspace")}})
                          for i, r in enumerate(rep["rows"])],
                 "logs": "job_log(job_id, run=k) reads the stage logs of run k"}
     out = {k: rep.get(k) for k in ("state", "strategy", "scores", "timings", "blocks", "outputs", "error", "time_s",
-                                   "warnings", "parameters") if k in rep}
+                                   "warnings", "stages", "parameters") if k in rep}
     if rep.get("state") == "done":
         vtk = (rep.get("outputs") or {}).get("vtk", [None])[0]
         bs = read_blocks_vtk(vtk) if vtk else None
@@ -673,15 +673,18 @@ def _workflow_file(name: str) -> Path:
 
 @tool
 def save_workflow(bs_id: str, name: str, placeholders: dict[str, str] | None = None, accept: dict | None = None,
-                  notes: list[str] | None = None, overwrite: bool = False, params: dict | None = None) -> dict:
+                  notes: list[str] | None = None, overwrite: bool = False, params: dict | None = None,
+                  op_params: dict[str, dict] | None = None) -> dict:
     """Turn the job behind bs_id and the block_ops applied after it into a workflow file for a geometry
     family. placeholders {param: value}: every occurrence of value (e.g. the sample name 'tistos_s1_0131')
     becomes ${param}; choose a value that appears only where samples differ. accept: acceptance of each
     run, e.g. {"valid": true, "blocks": [10, 17], "min_sj": 0.02} (default {"valid": true}). notes: the
     reasoning (the job's record_decision notes are added). params: strategy parameters that replace the job's
     values in the saved workflow (to try a change on the whole family with validate_workflow without a new job on
-    the first sample; validated values only count once validate_workflow accepts them). Returns the file and its
-    text; run it on other samples with validate_workflow."""
+    the first sample; validated values only count once validate_workflow accepts them). op_params {op: {param:
+    value}}: the same for ops: replaces parameters of every op of that name in the chain (job ops and block_ops),
+    or appends the op at the end of the chain when it is not in it (e.g. {"gate_block_opt": {"time_limit": 600}}).
+    Returns the file and its text; run it on other samples with validate_workflow."""
     from hexdp.pipeline.workflow import build_workflow, dump_workflow
 
     s = state()
@@ -711,14 +714,32 @@ def save_workflow(bs_id: str, name: str, placeholders: dict[str, str] | None = N
             raise ValueError(f"{st['name']} has no parameter {', '.join(unknown)} (known: {', '.join(known)})")
         st["params"] = {**(st.get("params") or {}), **_paths(registry.load("strategies", st["name"]), params)}
         notes = [*(notes or []), f"params changed after the job: {json.dumps(params)}"]
+    ops = [dict(o) if isinstance(o, dict) else o for o in entry["ops"]]
+    for op, prm in (op_params or {}).items():
+        plugin = registry.load("ops", op)                                # unknown op names fail here
+        unknown = [k for k in (prm or {}) if k not in plugin.params]
+        if unknown:
+            raise ValueError(f"op {op} has no parameter {', '.join(unknown)} (known: {', '.join(plugin.params)})")
+        prm = _paths(plugin, prm or {})
+        hit = False
+        for chain in (case.get("ops") or [], ops):
+            for i, o in enumerate(chain):
+                name = o if isinstance(o, str) else o.get("name")
+                if name == op:
+                    old_p = {} if isinstance(o, str) else (o.get("params") or {})
+                    chain[i] = {"name": op, "params": {**old_p, **prm}}
+                    hit = True
+        if not hit:
+            ops.append({"name": op, "params": prm})
+        notes = [*(notes or []), f"op {op} {'params changed' if hit else 'appended'} after the job: {json.dumps(prm)}"]
     job_notes = (jd / "agent_decisions.md").read_text().splitlines() if (jd / "agent_decisions.md").exists() else []
     summ = entry["bs"].summary(_geo_of(entry))
-    wf = build_workflow(case, name=name, ops=entry["ops"], placeholders=placeholders, data_root=s.data, accept=accept,
+    wf = build_workflow(case, name=name, ops=ops, placeholders=placeholders, data_root=s.data, accept=accept,
                         notes=[*job_notes, *(notes or [])], exporters=entry.get("exports", []),
                         origin={"job": entry["job"], "bs_id": bs_id, "geometry": case.get("geometry"),
                                 "chain": " -> ".join([f"job {entry['job']} (strategy)",
                                                       *[f"block_op {o.get('name', o) if isinstance(o, dict) else o}"
-                                                        for o in entry["ops"]], f"{bs_id} (saved)"]),
+                                                        for o in ops], f"{bs_id} (saved)"]),
                                 "blocks": summ.get("blocks"), "min_sj": summ.get("min_sj_fine")})
     f.parent.mkdir(parents=True, exist_ok=True)
     dump_workflow(wf, f)

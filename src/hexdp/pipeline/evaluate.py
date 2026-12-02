@@ -30,7 +30,21 @@ def row(report: dict) -> dict:
         "error": report.get("error"),
         "fine_cells": b.get("fine_cells"),
         "warnings": report.get("warnings") or [],
+        "stages": stages_text(report.get("stages")),
     }
+
+
+def stages_text(stages) -> str | None:
+    """'turbo_passage [layout camber] sJ -0.49, 15 inv -> gate_block_opt [rejected] sJ -0.49, 15 inv': the quality
+    after each stage that reports one (strategies and ops append to blocks.meta['stages'])."""
+    if not stages:
+        return None
+    out = []
+    for st in stages:
+        tag = st.get("layout") and f"layout {st['layout']}" or st.get("action")
+        q = f"sJ {st['min_sj']:.3f}, {st['inverted']} inv" if st.get("min_sj") is not None else ""
+        out.append(" ".join(x for x in (st.get("stage"), f"[{tag}]" if tag else "", q) if x))
+    return " -> ".join(out)
 
 
 def evaluate(case_files, rerun: bool = False) -> list[dict]:

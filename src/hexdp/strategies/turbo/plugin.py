@@ -71,7 +71,8 @@ class TurboPassageStrategy:
         "wake_grading": ParamSpec(False, "c5: the blade-normal grading fades out along the wake cut"),
         "outer_side": ParamSpec("blend", "c5: outer side nodes blend (blade mu and uniform) or follow (the mu of the "
                                 "blade nodes they face, shifted to reach the inlet corner)", choices=("blend", "follow")),
-        "layouts": ParamSpec("custom", "comma list of c5 layouts tried in order until one passes the gate, e.g. "
+        "layouts": ParamSpec("custom", "comma list of c5 layouts (topology c5 only; o4w has no layouts) tried in "
+                             "order until one passes the gate, e.g. "
                              "'custom,camber,periodic': custom = the options above; presets: main (= the defaults), "
                              "periodic (cut periodic, wake_grading, outer_side follow, n_te 32), periodic16 (the "
                              "same with n_te 16), camber (te_point camber, cut blend, wake_grading, outer_side follow, "
@@ -153,7 +154,13 @@ class TurboPassageStrategy:
             bs.meta.setdefault("warnings", []).append(
                 f"turbo_passage: no layout passed the gate (0 inverted, min sJ >= {params['gate_sj']}); best "
                 f"returned: layout {info['layout']}, min sJ {best[0][2]:.4f}, {-best[0][1]} inverted - try other "
-                "c5 options or presets via 'layouts'")
+                "c5 options or presets via 'layouts', or add the op gate_block_opt after the strategy (run_strategy "
+                "ops, block_op, or save_workflow op_params): it runs block_opt only when the gate fails")
+        bs.meta.setdefault("stages", []).append(
+            {"stage": "turbo_passage", "layout": info["layout"], "min_sj": float(best[0][2]),
+             "inverted": int(-best[0][1]),
+             "tried": ", ".join(f"{t['layout']}: " + (f"sJ {t['min_sj']:.3f}, {t['inverted']} inv" if "error" not in t
+                                                     else "build failed") for t in tries)})
         bs.meta["turbo"] = info
         (ctx.workspace / "turbo_passage.json").write_text(json.dumps(info, indent=1, default=float))
         ctx.decide("turbo_passage", f"{info['blocks']} blocks ({params['topology']}, layout {info['layout']})",

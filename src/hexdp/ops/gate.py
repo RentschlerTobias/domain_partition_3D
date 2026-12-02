@@ -102,6 +102,28 @@ class GateBlockOptOp:
             ok2, m2, inv2 = fine_gate(bs, params["min_sj"])
             rep["output"] = {"min_sj": m2, "inverted": inv2, "gate": ok2, "accepted": bool(r.get("accepted")),
                              "coupled_start": bool(use_start)}
+        if rep["ran"]:
+            r = rep["block_opt"]
+            why = r.get("rejected") or (r.get("periodic") or {}).get("coupled_result_rejected") or ""
+            if not r.get("accepted") and not rep["coupled_start"]:
+                bs.meta.setdefault("warnings", []).append(
+                    f"gate_block_opt: block_opt result rejected ({why or 'no improvement'}; stop: "
+                    f"{r.get('stop_reason')}, its result min sJ {(r.get('result') or {}).get('min_sj', float('nan')):.4f}, "
+                    f"{(r.get('result') or {}).get('inverted')} inverted) - the input is returned unchanged")
+            elif not rep["output"]["gate"]:
+                bs.meta.setdefault("warnings", []).append(
+                    f"gate_block_opt: block_opt accepted but the gate still fails (min sJ {rep['output']['min_sj']:.4f}, "
+                    f"{rep['output']['inverted']} inverted; stop: {r.get('stop_reason')}) - more time_limit, another "
+                    "start layout or another topology")
+        elif rep["skipped_inverted"]:
+            bs.meta.setdefault("warnings", []).append(
+                f"gate_block_opt: skipped, {inv} inverted cells > max_inverted {params['max_inverted']}")
+        out_q = rep.get("output") or rep["input"]
+        bs.meta.setdefault("stages", []).append(
+            {"stage": "gate_block_opt", "action": "pass" if ok else ("skipped" if hopeless else
+                                                                     ("accepted" if rep["output"]["accepted"] or rep["coupled_start"]
+                                                                      else "rejected")),
+             "min_sj": float(out_q["min_sj"]), "inverted": int(out_q["inverted"])})
         (ctx.workspace / "gate_block_opt.json").write_text(json.dumps(rep, indent=1, default=float))
         what = "pass" if ok else ("skipped: too many inverted cells" if hopeless else "block_opt")
         ctx.decide("gate_block_opt", what,

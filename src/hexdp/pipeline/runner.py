@@ -144,7 +144,8 @@ def run_case(case: Case, fresh: bool = False) -> dict:
                       features=[{"kind": f.kind, "confidence": f.confidence, "reasons": f.reasons} for f in res.features],
                       timings=res.timings, outputs=res.outputs, blocks=summary,
                       reference=compare_reference(summary, case.reference),
-                      warnings=list(res.blocks.meta.get("warnings") or []))
+                      warnings=list(res.blocks.meta.get("warnings") or []),
+                      stages=list(res.blocks.meta.get("stages") or []))
         if case.accept:
             report["accept"] = check_accept(summary, case.accept)
             report["accepted"] = all(v["ok"] for v in report["accept"].values())

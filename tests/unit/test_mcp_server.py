@@ -168,6 +168,12 @@ def test_workflow_from_a_session(data):
         tuned = payload(await s.call_tool("save_workflow", {"bs_id": split, "name": "boxes2",
                                                             "params": {"flat_tol": 1e-3}}))
         assert "flat_tol: 0.001" in tuned["text"]                       # changed without a new job
+        optypo = await s.call_tool("save_workflow", {"bs_id": split, "name": "boxes3",
+                                                     "op_params": {P + "SplitOp": {"nope": 1}}})
+        assert optypo.is_error and "no parameter nope" in optypo.content[0].text
+        added = payload(await s.call_tool("save_workflow", {"bs_id": split, "name": "boxes3",
+                                                            "op_params": {P + "DuplicateOp": {}}}))
+        assert P + "DuplicateOp" in added["text"] and "appended after the job" in added["text"]
         guard = await s.call_tool("validate_workflow", {"workflow": "boxes", "runs": [{"sample": "../charite_secret"}]})
         assert guard.is_error
         v = payload(await s.call_tool("validate_workflow", {"workflow": "boxes",

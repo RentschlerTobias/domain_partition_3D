@@ -119,6 +119,8 @@ def _band_layout(src, h=0.04, nmin=2, guard=0.1, core_pairing=True, embedded=Tru
         raise BandError("the band layout is not a full tensor grid")
     xs = m.X[:, 0]
     S3 = np.c_[R * np.cos(xs / R), R * np.sin(xs / R), m.X[:, 1]]
+    if src.get("skirt"):
+        S3 = lift_to_skirt(S3, m.X, src["skirt"], R, P, NB, len(loops))
     return dict(kind="band", r=R, z0=Z0, z1=Z1, period=P, symmetry=NB, dom0=dom0, shear=SH, lay=lay, mesh=m,
                 columns=C, rows=len(lay.Y) - 1, G2=G2, points=S3, core=dict(chosen) if core_pairing else None,
                 loops=src["loops"], min_sj=float(m.min_sj))
@@ -152,3 +154,39 @@ def band_layout(src, h=0.04, nmin=2, guard=0.1, core_pairing=True, embedded=True
     if best is None:
         raise err
     return best
+
+
+def lift_to_skirt(S3, X2, skirt, R, P, NB, n_loops):
+    """Band nodes over a fillet skirt (the flat part of a blade fillet, patches from the fillet foot w = 0 to the
+    cut row w = 1) moved radially onto it; nodes inside the cut row (under the blade section) onto the cut row's
+    radius. The hub surface then runs smoothly up the fillet: no block edge in the near-tangent fillet foot."""
+    from matplotlib.path import Path as MP
+    from scipy.interpolate import griddata
+
+    from hexdp.blocks.geom import rot_z
+
+    out = np.array(S3, float)
+    for k in range(n_loops):
+        patches = [rot_z(np.asarray(f, float), 2 * np.pi * k / max(NB, 1)) for f in skirt]
+        F = np.concatenate([f[:-1] for f in patches])                     # (columns, nw, 3) around the loop
+        ph = np.unwrap(np.unwrap(np.arctan2(F[..., 1], F[..., 0]), axis=0), axis=1)
+        x, z, r = R * ph, F[..., 2], np.hypot(F[..., 0], F[..., 1])
+        foot, cut = np.c_[x[:, 0], z[:, 0]], np.c_[x[:, -1], z[:, -1]]
+        r_cut = float(r[:, -1].mean())
+        for shift in (-P, 0.0, P):
+            q = np.c_[X2[:, 0] + shift, X2[:, 1]]
+            in_foot = MP(foot).contains_points(q, radius=1e-9)
+            if not in_foot.any():
+                continue
+            in_cut = MP(cut).contains_points(q, radius=1e-9)
+            ring = in_foot & ~in_cut
+            rr = np.full(len(q), R)
+            rr[in_cut] = r_cut
+            if ring.any():
+                v = griddata(np.c_[x.ravel(), z.ravel()], r.ravel(), q[ring], method="linear")
+                rr[ring] = np.where(np.isnan(v), R, v)
+            sel = in_foot
+            scale = rr[sel] / np.hypot(out[sel, 0], out[sel, 1])
+            out[sel, 0] *= scale
+            out[sel, 1] *= scale
+    return out

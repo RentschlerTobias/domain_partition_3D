@@ -45,17 +45,42 @@ def extend_root(blade, r_hub, nw):
     return out
 
 
-def rotor_description(z, fillet=True, loops=0):
+def fillet_split(fillet, r_hub, lift_deg):
+    """Index of the fillet row where the fillet surface has turned ``lift_deg`` up from the hub (mean over all
+    patch columns): below it the fillet is flat enough to be meshed as part of the hub surface."""
+    F = np.concatenate([np.asarray(f, float) for f in fillet])            # (columns, nw, 3)
+    r = np.hypot(F[..., 0], F[..., 1])
+    ph = np.unwrap(np.arctan2(F[..., 1], F[..., 0]), axis=1)
+    d_r = np.diff(r, axis=1)
+    d_s = np.hypot(r_hub * np.diff(ph, axis=1), np.diff(F[..., 2], axis=1))
+    angle = np.degrees(np.arctan2(d_r, d_s)).mean(axis=0)                   # per row step
+    above = np.flatnonzero(angle >= lift_deg)
+    return int(above[0]) if len(above) else F.shape[1] - 2
+
+
+def rotor_description(z, fillet=True, loops=0, fillet_lift_deg=0.0):
+    """Rotor input for band_layout / section_sweep. ``fillet_lift_deg`` > 0: the flat part of the fillet (up to
+    where it has turned that far from the hub) becomes part of the hub surface (``skirt``: band_layout lifts its
+    nodes onto it), the blade sweep starts above it; else the whole fillet is the sweep's first stage."""
     r = float(z["r_hub"])
     nb = int(z["nb"])
     blade = list(np.asarray(z["blade"]))
     first = list(np.asarray(z["fillet"])) if fillet else extend_root(blade, r, np.asarray(z["fillet"]).shape[2])
+    skirt = None
+    if fillet and fillet_lift_deg > 0:
+        k = fillet_split(first, r, fillet_lift_deg)
+        if k > 0:
+            skirt = [f[:, :k + 1] for f in first]
+            first = [f[:, k:] for f in first]
     pts, pins = footprint(first, r)
     P = 2 * np.pi * r
     nl = int(loops) or (int(z["n_loops"]) if "n_loops" in z else nb)               # blades in the solid (a hub with one blade: 1)
     loops = [(pts + [k * P / nb, 0.0], pins) for k in range(nl)]
-    return dict(r=r, z0=float(z["z0"]), z1=float(z["z1"]), symmetry=nl, loops=loops, stages=[first, blade],
-                fillet=bool(fillet))
+    out = dict(r=r, z0=float(z["z0"]), z1=float(z["z1"]), symmetry=nl, loops=loops, stages=[first, blade],
+               fillet=bool(fillet))
+    if skirt is not None:
+        out["skirt"] = skirt
+    return out
 
 
 class DtooRotor:
@@ -77,6 +102,9 @@ class DtooRotor:
                              "taken from the adapter"),
         "nu": ParamSpec(201, "surface samples along a patch", lower=3),
         "nw": ParamSpec(61, "surface samples from the hub to the tip", lower=3),
+        "fillet_lift_deg": ParamSpec(0.0, "> 0: the fillet up to this slope (deg from the hub) is meshed as part of "
+                                     "the hub surface (no block edge in the near-tangent fillet foot); 0: the whole "
+                                     "fillet is the first stage of the blade sweep", lower=0, upper=89),
     }
 
     def run(self, inputs, params, ctx):
@@ -93,7 +121,8 @@ class DtooRotor:
                        env={"OSLO_LOCK_PATH": "/tmp", "FOAM_SIGFPE": "0"})
         else:
             ctx.decide("dtoo_rotor", "reuse rotor.npz", [str(f)])
-        return {**rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"]), "surfaces_file": str(f)}
+        return {**rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"],
+                                    fillet_lift_deg=params["fillet_lift_deg"]), "surfaces_file": str(f)}
 
 
 class NpzRotor:
@@ -105,6 +134,9 @@ class NpzRotor:
         "surfaces": ParamSpec("", "the surface file; empty: rotor_surfaces.npz next to the case geometry", kind="path"),
         "fillet": ParamSpec(True, "keep the blade fillet (off: blade root extended radially to the hub)"),
         "blades": ParamSpec(0, "blades in the solid: 0 = all of the file (nb)", lower=0),
+        "fillet_lift_deg": ParamSpec(0.0, "> 0: the fillet up to this slope (deg from the hub) is meshed as part of "
+                                     "the hub surface (no block edge in the near-tangent fillet foot); 0: the whole "
+                                     "fillet is the first stage of the blade sweep", lower=0, upper=89),
     }
 
     def run(self, inputs, params, ctx):
@@ -115,4 +147,5 @@ class NpzRotor:
         if not f.exists():
             raise FileNotFoundError(f"rotor_npz: no surface file {f}")
         ctx.decide("rotor_npz", f"surfaces {f.name}", [str(f)])
-        return {**rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"]), "surfaces_file": str(f)}
+        return {**rotor_description(np.load(f), fillet=params["fillet"], loops=params["blades"],
+                                    fillet_lift_deg=params["fillet_lift_deg"]), "surfaces_file": str(f)}

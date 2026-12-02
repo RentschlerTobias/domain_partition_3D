@@ -278,6 +278,9 @@ def slide_corners(level_curves, PHI, corners, sides, root_curves, window=1.0, re
     return out
 
 
+BLEND_SHARE = 0.0
+
+
 def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", normal_cross=True, narrow_ratio=0.02,
                   corner_slide=False, slide_window=1.0, slide_reach=0.45, slide_shear=1.0):
     m, C, P, R = band["mesh"], band["columns"], band["period"], band["r"]
@@ -289,7 +292,10 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
     # radii of the stage ends (mean over the patch ends), levels per stage
     r_end = [float(np.mean([np.hypot(f[:, -1, 0], f[:, -1, 1]).mean() for f in st])) for st in stages]
     r_tip_min = min(float(np.hypot(f[:, -1, 0], f[:, -1, 1]).min()) for f in stages[-1])
-    r_start = [R] + r_end[:-1]
+    # the first stage starts where its patches start: R, or above it when the flat part of a fillet belongs to the
+    # hub surface (band_layout lifted the root section onto that radius)
+    r0 = float(np.mean([np.hypot(f[:, 0, 0], f[:, 0, 1]).mean() for f in stages[0]]))
+    r_start = [r0] + r_end[:-1]
     levels = []                                      # per stage: radii of the levels after the stage start
     for k, st in enumerate(stages):
         n = max(2, int(round((r_end[k] - r_start[k]) / h)))
@@ -552,11 +558,14 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
         ids[:, :, 0] = S0
         bounds = [0]
         r_first_end = r_end[0]
+        # the cross lines turn over the first stage, but at least over BLEND_SHARE of the root-tip distance (a short
+        # first stage, e.g. the steep rest of a fillet lifted into the hub surface, turned them too fast)
+        r_blend = max(r_first_end, r0 + BLEND_SHARE * (r_tip_min - r0))
         plan = []                                    # per level: stage, curves, cross-line weight, radius
         for sk, (faces, rr) in enumerate(zip(st_k, levels)):
             for r in rr:
                 # cross lines turn from the hub grid's direction (root) to the mid-line normal over the first stage
-                w = 1.0 if (sk > 0 or np.isnan(r)) else float(np.clip((r - R) / (r_first_end - R), 0, 1))
+                w = 1.0 if np.isnan(r) else float(np.clip((r - r0) / (r_blend - r0), 0, 1))
                 curves = [at_r(F, r) for F in faces]
                 r_lv = float(np.mean([np.hypot(c[:, 0], c[:, 1]).mean() for c in curves]))
                 plan.append((sk, curves, w, r_lv))
@@ -582,7 +591,7 @@ def section_sweep(band, stages, h=0.04, grading=(0.5, 1.0), prefix="blade", norm
 
     def label(F):
         r = np.hypot(F[:, 0], F[:, 1])
-        if np.abs(r - R).max() < 1e-6:
+        if np.abs(r - r0).max() < 1e-6 * max(r0, 1.0):
             return None                              # the root: interior once composed with the band's solid
         return f"{prefix}_tip" if r.min() >= tip_r else prefix
     return Part(prefix, np.array(pts), grids, label, {"blocks": len(grids), "stages": len(stages),

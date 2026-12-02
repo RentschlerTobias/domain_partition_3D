@@ -50,7 +50,8 @@ def revolve_fill(band, r_bore=0.0, nr=6, a_core=0.45, prefix="hub"):
         for J in range(NJ + 1):
             for I in range(NI):
                 S = np.asarray(pts[G2[I, J]])
-                B = np.array([S[0] * r_bore / R, S[1] * r_bore / R, S[2]])
+                rs = float(np.hypot(S[0], S[1]))                 # R, or more where the surface runs up a fillet
+                B = np.array([S[0] * r_bore / rs, S[1] * r_bore / rs, S[2]])
                 RING[I, 0, J] = G2[I, J]
                 for k in range(1, nr + 1):
                     t = k / nr

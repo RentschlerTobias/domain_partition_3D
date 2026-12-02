@@ -100,7 +100,15 @@ class Cad:
         g = self.g
         g.option.setNumber("Mesh.MeshSizeMax", size)
         g.option.setNumber("Mesh.MeshSizeMin", size * 0.2)
+        # no automatic switch to MeshAdapt when a face fails (it can run for hours on a B-spline face, see
+        # hexdp.io.gmsh_model); faces left empty are meshed again with the Delaunay algorithm
+        g.option.setNumber("Mesh.AlgorithmSwitchOnFailure", 0)
         g.model.mesh.generate(2)
+        empty = [f for f in self.faces if not len(g.model.mesh.getElementsByType(2, f)[0])]
+        if empty:
+            g.model.mesh.clear()
+            g.option.setNumber("Mesh.Algorithm", 5)
+            g.model.mesh.generate(2)
         out = {}
         for f in self.faces:
             nt, xyz, _ = g.model.mesh.getNodes(2, f, includeBoundary=True)

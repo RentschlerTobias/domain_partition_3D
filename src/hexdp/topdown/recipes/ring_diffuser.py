@@ -140,14 +140,16 @@ def _ring_groups(cad, roles):
 
 
 # ---------------------------------------------------------------------------------------------- layout
+KINK = 15.0              # deg: a cap meeting its side at more than this is a sharp corner (the vertex goes there)
 BLUNT_TURN = 45.0        # deg: corner on a rounded cap where its tangent has turned this far from the side
 
 
-def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None):
+def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None, wedge=None):
     """Anchors of the section at deg: ({(level, row): (r, z)}, {(level, row): CAD faces of the anchor}, levels,
     rows, reference z per level)"""
     sec = Section(cad, roles, deg)
     C = sec.curve
+    wedge = {} if wedge is None else wedge           # corner choice on sharp wedge caps, shared by all sections
     hub = sorted(sec.faces("hub"), key=lambda f: np.nanmean(C(f)[:, 1]))            # front nose, hub, rear nose
     nose_f, hub_mid, nose_r = hub[0], hub[1], hub[-1]
     if1, if2 = sorted(sec.faces("interface"), key=lambda f: np.nanmean(C(f)[:, 1]))
@@ -211,9 +213,33 @@ def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None):
                 break
             u = P[i] - P[i - 1]
             u = u / max(np.linalg.norm(u), 1e-300)
-            if math.degrees(math.acos(np.clip(u @ t, -1, 1))) >= turn:
+            a = math.degrees(math.acos(np.clip(u @ t, -1, 1)))
+            if i == 1 and a >= KINK:                  # cap and side meet at an angle: the corner itself
+                return (p, fs)
+            if a >= turn:
                 return (P[i - 1], _faces_at(caps, P[i - 1])) if i > 1 else (p, fs)
         return (P[i - 1], _faces_at(caps, P[i - 1]))
+
+    def cap_pair(caps, side_in, side_out, key):
+        """the two corners of a cap. On a sharp wedge whose sides both run into it tangentially, both walks end at
+        the tip (a strip of zero width behind it); then one corner goes back to where the cap meets its side: the
+        one that gives the strip's end face the larger angle to the direction in which the strip leaves the edge.
+        The choice is made on the first section and kept for all others (wedge[key]), so the blocks do not twist."""
+        a, b = cap_corner(caps, side_in), cap_corner(caps, side_out)
+        P = _cat([C(f)[~np.isnan(C(f)[:, 0])] for f in ([caps] if isinstance(caps, (int, np.integer)) else caps)])
+        length = float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
+        if np.linalg.norm(a[0] - b[0]) >= 0.1 * length:
+            return a, b
+        a0, b0 = cap_corner(caps, side_in, turn=0.0), cap_corner(caps, side_out, turn=0.0)
+        if key not in wedge:
+            near = lambda fs, p: C(min(fs, key=lambda f: min(np.linalg.norm(e - p) for e in (C(f)[0], C(f)[-1]))))
+            t = _side_dir(near(side_in, a0[0]), a0[0], 4 * length) + _side_dir(near(side_out, b0[0]), b0[0], 4 * length)
+            t = t / max(np.linalg.norm(t), 1e-300)
+            def score(p, q):                               # |sin| of the angle between end face p-q and t
+                u = (q[0] - p[0]) / max(np.linalg.norm(q[0] - p[0]), 1e-300)
+                return abs(u[0] * t[1] - u[1] * t[0])
+            wedge[key] = "in" if score(a0, b) >= score(a, b0) else "out"
+        return (a0, b) if wedge[key] == "in" else (a, b0)
 
     def _faces_at(caps, q, tol=1e-6):
         """the cap faces through the section point q (two where q is on the CAD edge between them)"""
@@ -221,10 +247,16 @@ def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None):
         d0 = min(near.values())
         return {f for f, d in near.items() if d <= d0 + tol * (1.0 + float(np.abs(q).max()))}
 
-    te_face = max(duct, key=lambda f: np.nanmax(C(f)[:, 1]))          # duct trailing edge face
-    outer_duct = [f for f in duct if f != te_face]
-    te_in = cap_corner(te_face, [shroud])
-    te_out = cap_corner(te_face, outer_duct)
+    # duct trailing edge: the outer side is the long duct face that reaches furthest back; the cap (one or more
+    # faces: a rounded nose or a wedge) is every duct face behind the ends of the two sides
+    zmax = lambda f: float(np.nanmax(C(f)[:, 1]))
+    zmin = lambda f: float(np.nanmin(C(f)[:, 1]))
+    long_ = [f for f in duct if zmax(f) - zmin(f) >= 0.5 * (zmax(shroud) - zmin(shroud))]
+    side_out = max(long_, key=zmax)
+    tol = 1e-6 * (1.0 + abs(zmax(side_out)))
+    te_caps = [f for f in duct if f != side_out and zmin(f) >= min(zmax(side_out), zmax(shroud)) - tol]
+    outer_duct = [f for f in duct if f not in te_caps]
+    te_in, te_out = cap_pair(te_caps, [shroud], [side_out], "te")
     if1_lo = corner(if1, [nose_f])
     if1_hi = corner(if1, duct)
     if2_lo = corner(if2, [hub_mid])
@@ -243,10 +275,16 @@ def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None):
     r_hub = float(if1_lo[0][0])
     c = core * r_hub / max(math.cos(math.radians(deg)), math.sin(math.radians(deg)))   # core square boundary
 
+    corners = [cap_pair(g["le"], [g["inner"]], [g["outer"]], f"le{k}") + cap_pair(g["te"], [g["inner"]], [g["outer"]], f"tr{k}")
+               for k, g in enumerate(rings)]                 # (le_in, le_out, te_in, te_out) per ring
     events = [("te", float(te_out[0][1]))]
-    for k, g in enumerate(rings):        # with a margin: the levels of the box around the ring (O-grid)
-        events += [(f"le{k}", min(float(np.nanmin(C(f)[:, 1])) for f in g["le"]) - margin),
-                   (f"tr{k}", max(float(np.nanmax(C(f)[:, 1])) for f in g["te"]) + margin)]
+    for k, g in enumerate(rings):
+        if margin > 0:                   # the levels of the box around the ring (O-grid)
+            events += [(f"le{k}", min(float(np.nanmin(C(f)[:, 1])) for f in g["le"]) - margin),
+                       (f"tr{k}", max(float(np.nanmax(C(f)[:, 1])) for f in g["te"]) + margin)]
+        else:                            # the levels at the ring's leading / trailing edge
+            events += [(f"le{k}", min(float(np.nanmin(C(f)[:, 1])) for f in g["le"])),
+                       (f"tr{k}", max(float(np.nanmax(C(f)[:, 1])) for f in g["te"]))]
     # the rear hub nose ends on the duct TE level, or on a level of its own when another event (a ring edge)
     # lies between the end of the nose and the duct TE
     nose_anchor = pt_r(nose_r, 0.6 * r_hub)
@@ -261,6 +299,12 @@ def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None):
             nose_level = min(events, key=lambda e: abs(e[1] - z_end))[0]
     if nose_level == "hend":
         events.append(("hend", z_hend))
+    if WAKE_LEVEL and margin <= 0:              # a short wake level behind every trailing edge (C-grid wake)
+        zs_ = sorted(z for _, z in events) + [z_out]
+        for n, z in list(events):
+            if n == "te" or n.startswith("tr"):
+                nxt = min(x for x in zs_ if x > z + 1e-9)
+                events.append(("w" + n, z + min(0.5 * (nxt - z), WAKE_LEVEL)))
     NL = nose_level                                          # the level that carries the rear nose
     events.sort(key=lambda e: e[1])
     levels = ["inlet", "tip", "if1", "if2"] + [e[0] for e in events] + ["outlet"]
@@ -298,14 +342,13 @@ def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None):
                 A[L[n], R["hub"]] = h
     ring_pts = {}
     for k, g in enumerate(rings):
-        le_in, le_out = cap_corner(g["le"], [g["inner"]]), cap_corner(g["le"], [g["outer"]])
-        te_i, te_o = cap_corner(g["te"], [g["inner"]]), cap_corner(g["te"], [g["outer"]])
+        le_in, le_out, te_i, te_o = corners[k]
         if margin <= 0:                     # the ring rows on the ring itself (the ring block is deleted)
             A[L[f"le{k}"], R[f"rin{k}"]], A[L[f"le{k}"], R[f"rout{k}"]] = le_in, le_out
             A[L[f"tr{k}"], R[f"rin{k}"]], A[L[f"tr{k}"], R[f"rout{k}"]] = te_i, te_o
             z0, z1 = le_in[0][1], te_i[0][1]
             for n, z in events:
-                if z0 < z < z1:
+                if z0 < z < z1 and n not in (f"le{k}", f"tr{k}"):     # other levels across the ring
                     A[L[n], R[f"rin{k}"]] = pt_z([g["inner"]], z)
                     A[L[n], R[f"rout{k}"]] = pt_z([g["outer"]], z)
             continue
@@ -330,7 +373,7 @@ def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None):
     zref = {}
     for i, n in enumerate(levels):
         zs = [p[1] for (li, _), p in A.items() if li == i]
-        zref[i] = z_in if n == "inlet" else z_out if n == "outlet" else float(np.mean(zs))
+        zref[i] = z_in if n == "inlet" else z_out if n == "outlet" else float(np.mean(zs)) if zs else dict(events)[n]
     for i in range(len(levels)):
         q = pt_z([ff], zref[i])
         A[i, R["ff"]] = np.array(q[0]) if q is not None else np.array([np.nanmax(C(ff)[:, 0]), zref[i]])
@@ -342,7 +385,64 @@ def layout(cad, roles, deg, rings, core, margin=0.0, nose_level=None):
     for i in (L["inlet"], L["outlet"]):                      # every vertex of the end levels is on that face
         for j in range(len(rows)):
             AF.setdefault((i, j), set()).add(inlet if i == L["inlet"] else outlet)
+    if WAKE_OPEN is not None and margin <= 0:
+        edges = [(L["te"], R["din"], R["dout"], [shroud], outer_duct, +1)]
+        for k, g in enumerate(rings):
+            edges += [(L[f"tr{k}"], R[f"rin{k}"], R[f"rout{k}"], [g["inner"]], [g["outer"]], +1),
+                      (L[f"le{k}"], R[f"rin{k}"], R[f"rout{k}"], [g["inner"]], [g["outer"]], -1)]
+        _wake_anchors(A, AF, edges, C, len(levels), len(rows), zref, L)
     return A, AF, levels, rows, zref, ring_pts, NL
+
+
+WAKE_LEVEL = 0.0         # distance of the wake level behind a trailing edge (at most half way to the next level)
+WAKE_OPEN = 0.25         # wake strip: widening per unit length behind / before a thin edge (None: rows as before)
+
+
+def _side_dir(P, p, length):
+    """unit (r, z) direction of the polyline P arriving at its end nearest p, averaged over the last ``length``"""
+    P = P[~np.isnan(P[:, 0])]
+    if np.linalg.norm(P[0] - p) < np.linalg.norm(P[-1] - p):
+        P = P[::-1]
+    s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+    q = P[np.searchsorted(s, s[-1] - length).clip(0, len(P) - 2)]
+    t = P[-1] - q
+    return t / max(np.linalg.norm(t), 1e-300)
+
+
+def _wake_anchors(A, AF, edges, C, nL, nR, zref, L):
+    """The two rows that wrap a thin edge (a ring, the duct) continue past it as a strip. Without anchors they
+    keep the radius of the edge and the strip meets the inclined edge at a slant (thin, sheared blocks). Here the
+    strip leaves the edge along the edge's direction (mean of its two sides) and opens by WAKE_OPEN per unit
+    length, on the first level behind (sign +1) or before (sign -1) the edge, kept clear of the neighbour rows."""
+    G0 = complete(A, nL, nR, zref)
+    for i, ja, jb, sa, sb, sign in edges:
+        n = i + sign
+        if not (0 <= n < nL) or (n, ja) in A or (n, jb) in A or (i, ja) not in A or (i, jb) not in A:
+            continue
+        pa, pb = A[i, ja], A[i, jb]
+        chord = 0.5 * float(np.linalg.norm(pa - pb)) + 1e-12
+        near = lambda fs, p: C(min(fs, key=lambda f: min(np.linalg.norm(e - p) for e in (C(f)[0], C(f)[-1]))))
+        ta = _side_dir(near(sa, pa), pa, 4 * chord)
+        tb = _side_dir(near(sb, pb), pb, 4 * chord)
+        t = ta + tb
+        t = t / max(np.linalg.norm(t), 1e-300)
+        if t[1] * sign <= 0.2:                                 # edge does not point along the levels' normal
+            continue
+        m = 0.5 * (pa + pb)
+        z = 0.5 * (G0[n, ja][1] + G0[n, jb][1])
+        s = (z - m[1]) / t[1]                                  # distance along t to the level
+        c = m[0] + s * t[0]
+        w = float(np.linalg.norm(pa - pb)) + WAKE_OPEN * abs(s)
+        lo = G0[n, ja - 1][0] if ja - 1 >= 0 else 0.0
+        hi = G0[n, jb + 1][0] if jb + 1 < nR else c + w
+        gap = hi - lo
+        if gap <= 0:
+            continue
+        w = min(w, 0.6 * gap)
+        c = float(np.clip(c, lo + 0.2 * gap + 0.5 * w, hi - 0.2 * gap - 0.5 * w)) if 0.4 * gap + w <= gap else 0.5 * (lo + hi)
+        A[n, ja] = np.array([c - 0.5 * w, G0[n, ja][1]])
+        A[n, jb] = np.array([c + 0.5 * w, G0[n, jb][1]])
+        AF.setdefault((n, ja), set()); AF.setdefault((n, jb), set())
 
 
 def complete(A, n_levels, n_rows, zref):
@@ -430,9 +530,10 @@ def build(cad, roles: dict, core: float = CORE, n_half: int = 2, ring_margin: fl
     rings = _ring_groups(cad, roles)
     dirs = [90.0 * k / (2 * n_half) for k in range(2 * n_half + 1)]
     lays, meta = {}, None
-    nose = None                                           # one level list for all sections: decided at the first
+    nose, wedge = None, {}                  # one level list and one wedge-corner choice for all sections (first)
     for d in dirs:
-        A, AF, levels, rows, zref, rp, nose = layout(cad, roles, d, rings, core, ring_margin, nose_level=nose)
+        A, AF, levels, rows, zref, rp, nose = layout(cad, roles, d, rings, core, ring_margin, nose_level=nose,
+                                                     wedge=wedge)
         lays[d] = (complete(A, len(levels), len(rows), zref), zref, AF, rp)
         meta = (levels, rows)
     levels, rows = meta

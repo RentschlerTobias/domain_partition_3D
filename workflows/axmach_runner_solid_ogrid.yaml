@@ -5,10 +5,11 @@
 # Input: the axmach solid folder (rotor.step) and the rotor surfaces (rotor_surfaces.npz, axmach
 # export.write_rotor_surfaces, with hub_zr for a non-cylindrical hub).
 #   hexdp run axmach_runner_solid_ogrid.yaml --set solid=<dir with rotor.step> --set surfaces=<rotor_surfaces.npz>
-#   --set sectors=1: one periodic sector (faces periodic_a / periodic_b); sectors=0: the full rotor
-parameters: {solid: null, surfaces: null, h: "0.06", sectors: "0", tag: rotor}
+#   --set sectors=1 --set shape=sector: one periodic sector (faces periodic_a / periodic_b), checked against
+#   sector.step; sectors=0 (shape=rotor): the full rotor
+parameters: {solid: null, surfaces: null, h: "0.06", sectors: "0", shape: rotor, tag: rotor}
 name: axmach_runner_solid_ogrid_${tag}
-geometry: ${solid}/rotor.step
+geometry: ${solid}/${shape}.step                      # the solid the mesh is checked against
 strategy:
   - name: composite
     params:

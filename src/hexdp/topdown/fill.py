@@ -309,6 +309,11 @@ def edge_points(bl, cad, a: int, b: int, n: int) -> np.ndarray:
         P = cad.curve_points(assoc[1], np.mod(s0 + t[:, 0] * (s1 - s0), L) if closed else s0 + t[:, 0] * (s1 - s0))
         P[0], P[-1] = A, B
         return P
+    f1 = _single(assoc[1]) if assoc and assoc[0] == "surface" else None
+    if f1 is not None and _on_face(cad, f1, [A, B]):
+        P = _uv_line(cad, f1, A, B, n)
+        if P is not None:
+            return P
     if _cyl_ok(bl, (a, b)):
         cA, cB = to_cyl(np.array([A, B]))
         P = from_cyl(cA + t * (cB - cA))
@@ -322,6 +327,57 @@ def edge_points(bl, cad, a: int, b: int, n: int) -> np.ndarray:
                 P = np.c_[[np.interp(t[:, 0] * s[-1], s, P[:, k]) for k in range(3)]].T
         P[0], P[-1] = A, B
     return P
+
+
+def _on_face(cad, f, Q) -> bool:
+    Q = np.asarray(Q, float)
+    scale = float(np.ptp(Q, axis=0).max()) if len(Q) > 1 else 1.0
+    return cad.face_uv_ok(f, Q, 1e-6 * (1.0 + scale) + 1e-3 * scale)
+
+
+def _uv_line(cad, f, A, B, n, m: int = 8):
+    """n+1 points from A to B on face f along the straight line in its (u, v) parameters, equally spaced in
+    arc length (a geodesic-like curve that follows the surface instead of the projected 3D chord)"""
+    uv = cad.face_uv(f, np.array([A, B]))
+    t = np.linspace(0, 1, m * n + 1)[:, None]
+    P = cad.face_eval(f, uv[0] + t * (uv[1] - uv[0]))
+    s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+    if not s[-1] > 0 or s[-1] > 3.0 * np.linalg.norm(B - A) + 1e-12:   # degenerate or a detour: not this way
+        return None
+    tt = np.interp(np.linspace(0, s[-1], n + 1), s, t[:, 0])[:, None]
+    P = cad.face_eval(f, uv[0] + tt * (uv[1] - uv[0]))
+    P[0], P[-1] = A, B
+    return P
+
+
+def _single(fs):
+    """the face id of a single-face association (int or 1-tuple), else None"""
+    if fs is None:
+        return None
+    if isinstance(fs, (int, np.integer)):
+        return int(fs)
+    fs = tuple(fs)
+    return int(fs[0]) if len(fs) == 1 else None
+
+
+def _uv_coons(cad, f, Gc):
+    """interior of a face grid on CAD face f: Coons patch of its boundary in the face's (u, v) parameters,
+    evaluated on the surface; None when the boundary is not on f"""
+    loop = np.vstack([Gc[:, 0], Gc[-1, 1:], Gc[-2::-1, -1], Gc[0, -2:0:-1]])
+    if not _on_face(cad, f, loop):
+        return None
+    U = cad.face_uv(f, loop)                               # unwrapped consistently along the loop
+    nu, nv = Gc.shape[0] - 1, Gc.shape[1] - 1
+    if np.abs(U[-1] - U[0]).max() > 0.25 * np.abs(U.max(0) - U.min(0)).max() + 1e-12:
+        return None                                         # the loop winds around a periodic direction
+    UV = np.empty(Gc.shape[:2] + (2,))
+    k = 0
+    UV[:, 0] = U[k:k + nu + 1]; k += nu + 1
+    UV[-1, 1:] = U[k:k + nv]; k += nv
+    UV[-2::-1, -1] = U[k:k + nu]; k += nu
+    UV[0, -2:0:-1] = U[k:k + nv - 1]
+    C = coons2(UV[0, :], UV[-1, :], UV[:, 0], UV[:, -1])
+    return cad.face_eval(f, C.reshape(-1, 2)).reshape(Gc.shape)
 
 
 def _cyl_grid(G):
@@ -383,14 +439,17 @@ def fill(bl, cad, h: float, raw: bool = False):
                 k = frozenset(int(v) for v in ids.ravel())
                 Gc, undo = _to_canonical(Fg, ids)
                 if k not in face_cache:
-                    if _cyl_ok(bl, k):
-                        Cc = _cyl_grid(Gc)
-                        S = from_cyl(coons2(Cc[0, :], Cc[-1, :], Cc[:, 0], Cc[:, -1]))
-                    else:
-                        S = coons2(Gc[0, :], Gc[-1, :], Gc[:, 0], Gc[:, -1])
-                    if k in bl.fassoc and S.shape[0] > 2 and S.shape[1] > 2:
-                        sh = S[1:-1, 1:-1].shape
-                        S[1:-1, 1:-1] = project_faces(cad, bl.fassoc[k], S[1:-1, 1:-1].reshape(-1, 3)).reshape(sh)
+                    fa = _single(bl.fassoc.get(k))
+                    S = _uv_coons(cad, fa, Gc) if fa is not None and min(Gc.shape[:2]) > 2 else None
+                    if S is None:                   # not on one CAD face: Coons in space (+ projection)
+                        if _cyl_ok(bl, k):
+                            Cc = _cyl_grid(Gc)
+                            S = from_cyl(coons2(Cc[0, :], Cc[-1, :], Cc[:, 0], Cc[:, -1]))
+                        else:
+                            S = coons2(Gc[0, :], Gc[-1, :], Gc[:, 0], Gc[:, -1])
+                        if k in bl.fassoc and S.shape[0] > 2 and S.shape[1] > 2:
+                            sh = S[1:-1, 1:-1].shape
+                            S[1:-1, 1:-1] = project_faces(cad, bl.fassoc[k], S[1:-1, 1:-1].reshape(-1, 3)).reshape(sh)
                     S[0, :], S[-1, :], S[:, 0], S[:, -1] = Gc[0, :], Gc[-1, :], Gc[:, 0], Gc[:, -1]
                     face_cache[k] = S
                 G[tuple(idx)] = undo(face_cache[k])

@@ -143,6 +143,36 @@ class OccCAD:
             out[n] = sa.Value(u, v).Coord()
         return out
 
+    def face_uv(self, f: int, Q) -> np.ndarray:
+        """surface parameters (u, v) of the closest points on face f (clamped to the face's uv box); on a
+        periodic surface the values are unwrapped along Q (each within half a period of the one before)"""
+        from OCC.Core.gp import gp_Pnt
+        self.project_face(f, Q[:1])                       # fills the surface cache
+        sa, (u0, u1, v0, v1) = self._surf[f]
+        out = np.empty((len(Q), 2))
+        for n, q in enumerate(np.asarray(Q, float)):
+            uv = sa.ValueOfUV(gp_Pnt(*q), 1e-9)
+            out[n] = uv.X(), uv.Y()
+        S = sa.Surface()
+        for k, (per, period, lo, hi) in enumerate(((S.IsUPeriodic(), S.UPeriod() if S.IsUPeriodic() else 0, u0, u1),
+                                                   (S.IsVPeriodic(), S.VPeriod() if S.IsVPeriodic() else 0, v0, v1))):
+            if per:
+                d = np.diff(out[:, k])
+                out[1:, k] = out[0, k] + np.cumsum(d - period * np.round(d / period))
+            else:
+                out[:, k] = np.clip(out[:, k], lo, hi)
+        return out
+
+    def face_eval(self, f: int, UV) -> np.ndarray:
+        """points of face f's surface at the parameters UV (n, 2)"""
+        sa = self._surf[f][0]
+        return np.array([sa.Value(float(u), float(v)).Coord() for u, v in np.asarray(UV, float)])
+
+    def face_uv_ok(self, f: int, Q, tol: float) -> bool:
+        """True when the points Q lie on face f (within tol): their uv are meaningful"""
+        P = self.project_face(f, Q)
+        return bool(np.all(np.linalg.norm(P - np.asarray(Q, float), axis=1) <= tol))
+
     def face_normal(self, f: int, q) -> np.ndarray:
         """unit normal of face f at the closest point to q (orientation of the face respected)"""
         from OCC.Core.BRep import BRep_Tool

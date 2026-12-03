@@ -183,32 +183,29 @@ report + metrics, `output/extracted/` STL + boundary quad VTK. With `--plots`
 one showcase series lands in `output/plots/` (steps 01–07 per part, 08–11 per
 method).
 
-## HydroAI integration (optional)
+## Mesh catalog (`hexdp.catalog`)
 
-hexdp is also a plugin of the HydroAI workbench, and it works without it: `src/hexdp/hydroai/` never imports HydroAI.
-HydroAI finds it through the entry point `hydroai.plugins` (`hexdp = "hexdp.hydroai"`, manifest
-`src/hexdp/hydroai/hydroai-plugin.toml`, browser modules in `src/hexdp/hydroai/ui/`).
+Provenance records, web previews and an index of meshed datasets. These are plain command-line tools that read and
+write files. Front ends build on them; the HydroAI workbench has its hexdp adapter in its own repo and needs nothing
+here beyond this package.
 
-- **Provenance nodes** (`hexdp.hydroai.node`): every result is a `node.json`. It holds the type, the tool
+- **Provenance nodes** (`hexdp.catalog.node`): every result is a `node.json`. It holds the type, the tool
   version, the config, `inputs` (edges to the results it was made from), the outputs, the status and the metrics.
   The id is a hash of what determines the result, so the same inputs give the same id and identical components are
   shared. Files are the source of truth; any index or database is derived from them.
 - **Workflow target**: a workflow names what it meshes, e.g. `target: {component: runner, kind: cfd, machine: axmach}`.
   `kind` is `cfd` or `mech`. The run ignores the field.
-- **Web preview** (`python -m hexdp.hydroai.preview MESH OUT`): writes `mesh.json` + `mesh.bin`. They hold the
+- **Web preview** (`python -m hexdp.catalog.preview MESH OUT`): writes `mesh.json` + `mesh.bin`. They hold the
   boundary faces (every face for a block structure), the edges, the block id and the scaled Jacobian per cell.
-- **Library** (`python -m hexdp.hydroai.library WORKFLOWS SAMPLES OUT [--previews first|all|none|s11,s12]`):
+  `src/hexdp/catalog/web/meshbin.js` parses them in a browser (standalone ES module).
+- **Library** (`python -m hexdp.catalog.library WORKFLOWS SAMPLES OUT [--previews first|all|none|s11,s12]`):
   indexes a workflow dataset such as `ui_data/cases/workflows` as nodes (sample geometry → mesh), keeping only the
   parameters each component depends on. It also writes previews of the final meshes and of every stage. For a
   HydroAI project, write to `PROJECT/meshes/library`:
 
   ```bash
-  python -m hexdp.hydroai.library ui_data/cases/workflows ui_data/cases/hexdp_agent/data/axmach_2026-12 my_project/meshes/library
+  python -m hexdp.catalog.library ui_data/cases/workflows ui_data/cases/hexdp_agent/data/axmach_2026-12 my_project/meshes/library
   ```
-
-  HydroAI then shows the reference mesh nearest to the design for each component in its 3D view. The
-  **Meshing assistant** pane chooses the workflow and the reference sample, and the 3D view steps through the
-  stages.
 
 ## Layout
 

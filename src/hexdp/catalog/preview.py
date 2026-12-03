@@ -15,7 +15,7 @@ What is kept:
 Vertices are not shared between faces, so a face shows the colour of its cell. Coordinates stay in the frame of the
 mesh (``frame`` says which); the viewer maps them.
 
-    python -m hexdp.hydroai.preview MESH.vtk OUT_DIR [--name mesh] [--frame axmach]
+    python -m hexdp.catalog.preview MESH.vtk OUT_DIR [--name mesh] [--frame axmach]
 """
 
 import argparse
@@ -176,7 +176,7 @@ def convert(path, out_dir, name="mesh", frame="axmach", extra=None):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="python -m hexdp.hydroai.preview", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="python -m hexdp.catalog.preview", description=__doc__.split("\n\n")[0])
     ap.add_argument("mesh", type=Path)
     ap.add_argument("out", type=Path)
     ap.add_argument("--name", default="mesh")

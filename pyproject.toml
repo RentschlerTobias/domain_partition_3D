@@ -68,14 +68,11 @@ revolve_fill = "hexdp.blocks.revolve:RevolveFill"
 section_sweep = "hexdp.blocks.sweep:SectionSweep"
 ogrid_runner = "hexdp.blocks.ogrid_rotor:OgridRunner"
 
-[project.entry-points."hydroai.plugins"]   # optional: HydroAI finds the manifest next to hexdp/hydroai/__init__.py
-hexdp = "hexdp.hydroai"
-
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"hexdp.hydroai" = ["hydroai-plugin.toml", "ui/*.js", "ui/lib/*.js"]
+"hexdp.catalog" = ["web/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

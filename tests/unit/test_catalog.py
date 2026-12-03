@@ -1,18 +1,16 @@
-"""HydroAI integration (hexdp.hydroai): provenance nodes, web previews, the dataset library, the plugin manifest.
-None of it needs HydroAI installed."""
+"""Mesh catalog (hexdp.catalog): provenance nodes, web previews, the dataset library, the workflow target block."""
 
 import json
-import tomllib
 from pathlib import Path
 
 import meshio
 import numpy as np
 import pytest
 
-from hexdp.hydroai import components as C
-from hexdp.hydroai import library as LIB
-from hexdp.hydroai import node as N
-from hexdp.hydroai import preview as PV
+from hexdp.catalog import components as C
+from hexdp.catalog import library as LIB
+from hexdp.catalog import node as N
+from hexdp.catalog import preview as PV
 from hexdp.pipeline.case import CaseError, _target
 
 PKG = Path(N.__file__).parent
@@ -52,8 +50,8 @@ def test_node_write_read_and_check(tmp_path):
 def test_relevant_parameters_per_component():
     params = {"meridian.z[station=inlet]": 0.0, "runner.n_blades": 5, "guide_vane.n_blades": 8, "draft_tube.n_rings": 0}
     assert C.relevant("runner", params) == {"meridian.z[station=inlet]": 0.0, "runner.n_blades": 5}
-    assert C.hydroai_component("draft_tube_round") == ("draft_tube", "cfd")
-    assert C.hydroai_component("runner_solid") == ("runner", "mech")
+    assert C.case_component("draft_tube_round") == ("draft_tube", "cfd")
+    assert C.case_component("runner_solid") == ("runner", "mech")
     # changing the guide vane does not change the runner's identity
     p2 = {**params, "guide_vane.n_blades": 9}
     assert N.params_hash(C.relevant("runner", params)) == N.params_hash(C.relevant("runner", p2))
@@ -136,7 +134,7 @@ def test_library_nodes_edges_and_previews(tmp_path):
     assert next(n for n in idx2["nodes"] if n.get("sample") == "s01" and n["type"] == "mesh")["preview"] == s1["preview"]
 
 
-# ---------------------------------------------------------------- workflow target, manifest
+# ---------------------------------------------------------------- workflow target, browser parser
 def test_workflow_target_block():
     assert _target(None) == {}
     assert _target({"component": "runner"}) == {"component": "runner", "kind": "cfd"}
@@ -153,10 +151,7 @@ def test_repo_axmach_workflows_name_their_target():
         assert t["component"] in ("guide_vane", "runner", "draft_tube", "farfield") and t["kind"] in ("cfd", "mech"), f.name
 
 
-def test_plugin_manifest_points_at_existing_modules():
-    m = tomllib.loads((PKG / "hydroai-plugin.toml").read_text())
-    assert m["name"] == "hexdp" and m["stage"] == "mesh"
-    mods = [m["parts"]["module"], *(p["module"] for p in m["panes"])]
-    assert all((PKG / mod).is_file() for mod in mods)
-    for c in m["commands"]:
-        assert c["run"].startswith("python -m hexdp.hydroai.")
+
+def test_browser_parser_is_a_standalone_module():
+    src = (PKG / "web" / "meshbin.js").read_text()
+    assert "import " not in src and "export function parsePreview" in src

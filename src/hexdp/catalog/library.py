@@ -17,7 +17,7 @@ Output (OUT, e.g. PROJECT/meshes/library):
     previews/<node hash>/stages.json                steps, each with its preview
     previews/<node hash>/stages/<NN>.json|bin
 
-    python -m hexdp.hydroai.library WORKFLOWS SAMPLES OUT [--previews first|all|none|s11,s12]
+    python -m hexdp.catalog.library WORKFLOWS SAMPLES OUT [--previews first|all|none|s11,s12]
 """
 
 import argparse
@@ -76,7 +76,7 @@ def scan(workflows, samples):
         dcomp = wf_dir.parent.name
         wf = yaml.safe_load(wf_file.read_text(encoding="utf-8")) or {}
         target = wf.get("target") or {}
-        comp, kind = (target.get("component"), target.get("kind", "cfd")) if target else C.hydroai_component(dcomp)
+        comp, kind = (target.get("component"), target.get("kind", "cfd")) if target else C.case_component(dcomp)
         rows = read_summary(wf_dir / "summary.csv")
         name = wf_dir.name
         tool = {"name": "hexdp", "version": str((wf.get("origin") or {}).get("hexdp", ""))}
@@ -190,7 +190,7 @@ def build_library(workflows, samples, out, previews="first", log=print):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="python -m hexdp.hydroai.library", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="python -m hexdp.catalog.library", description=__doc__.split("\n\n")[0])
     ap.add_argument("workflows", type=Path, help="folder <component>/<workflow>/workflow.yaml (e.g. ui_data/cases/workflows)")
     ap.add_argument("samples", type=Path, help="folder <component>/<sample>/params.json (e.g. .../data/axmach_2026-12)")
     ap.add_argument("out", type=Path, help="output folder (e.g. PROJECT/meshes/library)")

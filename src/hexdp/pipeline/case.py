@@ -26,7 +26,7 @@ A workflow is a case with parameters: one file for a whole geometry family.
     geometry: ${HEXDP_DATA}/tistos/${sample}/mesh.msh
     accept: {valid: true, blocks: [10, 17], min_sj: 0.02}   # acceptance of each run (blocks: n or [lo, hi])
     target: {component: runner, kind: cfd, machine: axmach}   # what the workflow meshes (component of the machine,
-                                                    #   cfd or mech); read by indexes and HydroAI, ignored by the run
+                                                    #   cfd or mech); read by indexes and front ends, ignored by the run
     origin: {...}                                   # informational: where and how it was found
     notes: [...]                                    # the reasoning behind the choices
 

@@ -9,6 +9,7 @@
 #   sector.step; sectors=0 (shape=rotor): the full rotor
 parameters: {solid: null, surfaces: null, h: "0.06", sectors: "0", shape: rotor, tag: rotor}
 name: axmach_runner_solid_ogrid_${tag}
+target: {component: runner, kind: mech, machine: axmach}
 geometry: ${solid}/${shape}.step                      # the solid the mesh is checked against
 strategy:
   - name: composite

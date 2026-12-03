@@ -12,6 +12,7 @@
 # -> checkMesh (one boundary patch) -> sample.npz / report.json / blocks.vtk / mesh.vtk.
 parameters: {dir: null}
 name: axmach_kinetic_like_dt
+target: {component: draft_tube, kind: cfd, machine: axmach}
 geometry: ${dir}/walls/walls.step
 strategy:
   - name: phi_sweep

@@ -1,0 +1,35 @@
+# HydroAI plugin manifest of hexdp. Passive: only HydroAI reads it (entry point hydroai.plugins = hexdp.hydroai);
+# hexdp itself never imports HydroAI.
+name    = "hexdp"
+version = "0.1.0"
+stage   = "mesh"
+sdk     = ">=1"
+
+[parts]                     # CFD and FE meshes of a design as parts of the shared 3D view
+module = "ui/parts.js"
+
+[[panes]]
+id = "plan"
+label = "Meshing assistant"
+glyph = "ME"
+part = true
+module = "ui/mesh_plan.js"
+description = "Mesh workflows per component of the design: templates, success in the dataset, nearest reference mesh"
+
+[io]
+reads  = ["machines/*.yaml", "meshes/library/index.json", "meshes/library/previews/**"]
+writes = ["meshes/library/**"]
+
+[[commands]]
+id = "library"
+run = "python -m hexdp.hydroai.library {workflows} {samples} {workdir}"
+args = ["workflows", "samples"]
+outputs = ["index.json", "previews/**"]
+description = "Index a workflow dataset (e.g. ui_data/cases/workflows) with previews of one run per workflow"
+
+[[commands]]
+id = "preview"
+run = "python -m hexdp.hydroai.preview {mesh} {workdir}"
+args = ["mesh"]
+outputs = ["mesh.json", "mesh.bin"]
+description = "Web preview of one mesh file (boundary faces, edges, block id, scaled Jacobian)"

@@ -25,6 +25,8 @@ A workflow is a case with parameters: one file for a whole geometry family.
     name: tistos_${sample}                          # ${name} of a parameter anywhere in a string value
     geometry: ${HEXDP_DATA}/tistos/${sample}/mesh.msh
     accept: {valid: true, blocks: [10, 17], min_sj: 0.02}   # acceptance of each run (blocks: n or [lo, hi])
+    target: {component: runner, kind: cfd, machine: axmach}   # what the workflow meshes (component of the machine,
+                                                    #   cfd or mech); read by indexes and HydroAI, ignored by the run
     origin: {...}                                   # informational: where and how it was found
     notes: [...]                                    # the reasoning behind the choices
 
@@ -42,7 +44,7 @@ import yaml
 
 KEYS = {"name", "geometry", "mesh_size", "roles", "detectors", "strategy", "params", "ops", "discretiser",
         "filler", "exporters", "reuse", "resources", "workspace", "reference", "description", "save_stages",
-        "parameters", "accept", "origin", "notes",
+        "parameters", "accept", "origin", "notes", "target",
         "family"}   # family: dataset recipe of hexdp.datagen (sampler, geometry stage, gate, recovery); ignored here
 
 
@@ -75,6 +77,10 @@ class Case:
     parameters: dict = field(default_factory=dict)      # the values used (workflows)
     accept: dict = field(default_factory=dict)
     save_stages: str = "blocks"      # every step of the chain to <workspace>/stages ("blocks") or not ("off")
+    target: dict = field(default_factory=dict)   # {component, kind, machine}: what the workflow meshes
+
+
+TARGET_KINDS = ("cfd", "mech")
 
 
 class CaseError(ValueError):
@@ -205,6 +211,7 @@ def parse(data: dict, base: Path, path: Path | None = None, overrides: dict | No
         parameters=values,
         accept=dict(data.get("accept") or {}),
         save_stages=str(data.get("save_stages", "blocks")),
+        target=_target(data.get("target")),
     )
     if not case.geometry.exists():
         raise CaseError(f"geometry not found: {case.geometry}")
@@ -212,6 +219,18 @@ def parse(data: dict, base: Path, path: Path | None = None, overrides: dict | No
     if missing:
         raise CaseError(f"reuse file(s) not found: {missing}")
     return case
+
+
+def _target(value):
+    """Check the optional `target:` block ({component, kind, machine})."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not isinstance(value.get("component"), str):
+        raise CaseError("target: needs at least a component name, e.g. {component: runner, kind: cfd}")
+    kind = value.get("kind", "cfd")
+    if kind not in TARGET_KINDS:
+        raise CaseError(f"target.kind must be one of {', '.join(TARGET_KINDS)}, not {kind!r}")
+    return {**value, "kind": kind}
 
 
 def load_case(path, overrides: dict | None = None, workspace_root=None) -> Case:

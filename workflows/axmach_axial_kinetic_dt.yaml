@@ -3,6 +3,7 @@
 #   hexdp run axmach_axial_kinetic_dt.yaml --set dir=<folder with passage.step and roles.json>
 parameters: {dir: null, threads: "4"}
 name: axmach_axial_kinetic_dt
+target: {component: draft_tube, kind: cfd, machine: axmach}
 geometry: ${dir}/passage.step
 strategy:
   - name: hexdp.strategies.turbo.plugin:TurboSectorStrategy

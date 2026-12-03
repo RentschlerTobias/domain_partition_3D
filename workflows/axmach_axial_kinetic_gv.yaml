@@ -9,6 +9,7 @@
 #   hexdp run axmach_axial_kinetic_gv.yaml --set dir=<folder with passage.step and roles.json>
 parameters: {dir: null, threads: "4"}
 name: axmach_axial_kinetic_gv
+target: {component: guide_vane, kind: cfd, machine: axmach}
 geometry: ${dir}/passage.step
 strategy:
   - name: hexdp.strategies.turbo.plugin:TurboPassageStrategy

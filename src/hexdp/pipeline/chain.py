@@ -11,7 +11,7 @@ import time
 
 from dataclasses import dataclass, field
 
-from hexdp.contracts import Context, Feature, Score, resolve_params
+from hexdp.contracts import Context, Feature, Score, default_knowledge_for, resolve_params
 from hexdp.core.blockstructure import BlockStructure
 from hexdp.core.geometry import Geometry
 
@@ -30,6 +30,18 @@ class ChainResult:
     strategy: str
     timings: dict[str, float] = field(default_factory=dict)
     outputs: dict[str, list[str]] = field(default_factory=dict)
+
+
+def _result_metrics(bs: BlockStructure, before: dict | None = None) -> dict:
+    """blocks / min_sj / inverted of the result (and of the start) for the educational trace steps."""
+    from hexdp.quality.hexq import structure_quality
+
+    q = structure_quality(bs)
+    if before is None:
+        return {"blocks": int(bs.n_blocks), "min_sj": float(q["min_sj"]), "inverted": int(q["inverted"])}
+    return {"blocks": int(bs.n_blocks), "blocks_before": int(before["blocks"]),
+            "min_sj": float(q["min_sj"]), "min_sj_before": float(before["min_sj"]),
+            "inverted": int(q["inverted"])}
 
 
 def detect(geo: Geometry, detectors: list[Stage], ctx: Context) -> list[Feature]:
@@ -74,16 +86,22 @@ def run_chain(geo: Geometry, ctx: Context, *, detectors=(), strategies, ops=(), 
     feats = timed("detect", detect, geo, list(detectors), ctx)
     st, scores = choose_strategy(geo, feats, list(strategies), ctx)
     bs = timed(f"strategy:{st.plugin.name}", st.plugin.run, geo, feats, resolve_params(st.plugin.params, st.params), ctx)
-    ctx.step(st.plugin.name, "result", bs, note=f"{bs.n_blocks} blocks")
+    ctx.step(st.plugin.name, "result", bs, note=f"{bs.n_blocks} blocks",
+             title=f"{st.plugin.name}: result", metrics=_result_metrics(bs),
+             knowledge=("sector_and_sweep_blocking" if st.plugin.name in ("turbo_sector", "sweep", "cgrid", "phi_sweep")
+                        else "scaled_jacobian_gate"))
     for op in ops:
         sc = op.plugin.applicable(bs, geo)
         if not sc.ok:
             ctx.decide("op", f"skip {op.plugin.name}", sc.reasons + [f"needs {m}" for m in sc.missing])
             continue
         n0 = bs.n_blocks
+        q0 = _result_metrics(bs)
         bs = timed(f"op:{op.plugin.name}", op.plugin.apply, bs, geo, resolve_params(op.plugin.params, op.params), ctx)
         ctx.decide("op", op.plugin.name, sc.reasons + [f"{n0} -> {bs.n_blocks} blocks"])
-        ctx.step(op.plugin.name, "result", bs, note=f"{n0} -> {bs.n_blocks} blocks")
+        ctx.step(op.plugin.name, "result", bs, note=f"{n0} -> {bs.n_blocks} blocks",
+                 title=f"{op.plugin.name}: result", metrics=_result_metrics(bs, q0),
+                 knowledge=default_knowledge_for(op.plugin.name))
     if discretiser is not None:
         bs = timed(f"discretise:{discretiser.plugin.name}", discretiser.plugin.apply, bs, geo,
                    resolve_params(discretiser.plugin.params, discretiser.params), ctx)

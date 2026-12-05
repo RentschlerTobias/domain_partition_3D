@@ -71,6 +71,11 @@ ogrid_runner = "hexdp.blocks.ogrid_rotor:OgridRunner"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# Knowledge cards ship with the repository (hydroai-plugin.toml: knowledge_dir = "knowledge/meshing")
+# and are read from the repo root by the UI and the tests.
+[tool.setuptools.data-files]
+"share/hexdp/knowledge/meshing" = ["knowledge/meshing/*.yaml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider"

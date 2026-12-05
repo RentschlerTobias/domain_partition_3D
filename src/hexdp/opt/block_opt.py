@@ -154,8 +154,8 @@ DEFAULTS = {
     # the Jacobians and their backward pass dominate an evaluation, the far, good cells cannot fold within
     # the few steps between two re-projections, where the active set and the best state use every cell
     "untangle_active": 0.0,
-    "local_backoff": 4,
-    "untangled_guard": 0.5,                            # Hausdorff / chord guard (1 + this) x input for an untangled tangled input                                # halvings start -> solution when a round's end check fails
+    "local_backoff": 4,                                # halvings along start -> solution when a round's end check fails
+    "untangled_guard": 0.5,                            # Hausdorff / chord guard (1 + this) x input for an untangled tangled input
     # improve phase: gradient of the TMOP mean + hinge on the cells below this sJ only (re-selected at every
     # re-projection; 0 = all cells); validity, minimum and floor are still checked on every cell (no grad)
     "improve_active": 0.0,
@@ -784,19 +784,18 @@ def optimise(model: BlockModel, verbose: bool = True, **kw) -> dict:
     elif mode != "global":
         # local max-min also on a tangled start (no valid cell may tangle, the worst rise); what stays
         # tangled goes to the global untangling below
-        if True:
-            mode_eff = mode
-            t_l = time.time()
-            local_rep = run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace, verbose)
-            best = local_rep.pop("best")
-            stop["local_s"] = round(time.time() - t_l, 2)
-            stop["reason"] = local_rep["stop"]
-            model.set_state(best[1])
-            if mode == "local_then_global" or best[0][0] < 0:
-                model.reproject()                          # the global phase needs every tangent plane
-                touched[:] = True
-            if best[0][0] < 0:
-                mode_eff = "global"
+        mode_eff = mode
+        t_l = time.time()
+        local_rep = run_local(model, p, params, sizes, Winv, chord_max, t_start, touched, trace, verbose)
+        best = local_rep.pop("best")
+        stop["local_s"] = round(time.time() - t_l, 2)
+        stop["reason"] = local_rep["stop"]
+        model.set_state(best[1])
+        if mode == "local_then_global" or best[0][0] < 0:
+            model.reproject()                          # the global phase needs every tangent plane
+            touched[:] = True
+        if best[0][0] < 0:
+            mode_eff = "global"
     else:
         mode_eff = "global"
     t_g = time.time()
@@ -1043,6 +1042,52 @@ def periodic_setup(bs, mode="auto", verbose=True):
     return bs, {"R": R, "pairs": per.node_pairs(bs, m), "angle_deg": rot["angle_deg"], "axis": rot["axis"]}, rep
 
 
+def emit_baseline(ctx, bs):
+    """The pre-optimisation state as an educational stage (``block_opt.baseline``): block count,
+    worst-corner scaled Jacobian and inverted cells before any vertex moves
+    (knowledge: block_vertex_optimization)."""
+    from hexdp.quality.hexq import structure_quality
+
+    q = structure_quality(bs)
+    ctx.step("block_opt", "baseline", bs, title="Block optimization baseline",
+             metrics={"blocks": int(bs.n_blocks), "min_sj": float(q["min_sj"]), "inverted": int(q["inverted"])},
+             note="start: block vertices on CAD curves / surfaces and inside, topology and cell counts fixed",
+             knowledge="block_vertex_optimization")
+
+
+def emit_progress(ctx, rep):
+    """``block_opt.progress`` trace events along the optimiser trace: how the worst-corner scaled Jacobian
+    improved while vertices / edge curves moved (at most 3 events, before the result stage)."""
+    trace = [t for t in (rep.get("trace") or []) if t]
+    q_in = rep.get("input") or {}
+    r = rep.get("result") or {}
+    picks = ([trace[0], trace[len(trace) // 2], trace[-1]] if len(trace) > 3 else trace) or [None]
+    for t in picks:
+        metrics = {"min_sj": float(t[1]) if t is not None else float(r.get("min_sj", 0.0)),
+                   "min_sj_before": float(q_in.get("min_sj", 0.0))}
+        if t is not None:
+            metrics["time_s"] = round(float(t[0]), 3)
+        ctx.emit_trace("block_opt.progress", title="Block optimization progress", metrics=metrics,
+                       detail={"mode": rep.get("mode"), "stop_reason": rep.get("stop_reason"),
+                               "touched_nodes": rep.get("touched_nodes"), "iterations": rep.get("iterations")},
+                       knowledge="block_vertex_optimization")
+
+
+def emit_result(ctx, bs_in, out, rep, q=None):
+    """The ``block_opt.result`` stage with blocks / min_sJ / inverted before -> after (used where the chain
+    has no result step for the embedded block_opt run, e.g. inside gate_block_opt). ``q`` selects the
+    quality dict of the structure actually used (``result`` when accepted, ``input`` when the start was kept)."""
+    q_in = rep.get("input") or {}
+    r = q or rep.get("result") or {}
+    ctx.step("block_opt", "result", out, title="Block optimization result",
+             metrics={"blocks": int(out.n_blocks), "blocks_before": int(bs_in.n_blocks),
+                      "min_sj": float(r.get("min_sj", 0.0)), "min_sj_before": float(q_in.get("min_sj", 0.0)),
+                      "inverted": int(r.get("inverted", 0))},
+             note=f"{bs_in.n_blocks} -> {out.n_blocks} blocks, min sJ {float(q_in.get('min_sj', 0.0)):.4f} -> "
+                  f"{float(r.get('min_sj', 0.0)):.4f}",
+             knowledge="block_vertex_optimization")
+
+
 class BlockOptOp:
     """Optimise block vertices, edge curves and edge grading through the TFI with a TMOP objective;
     topology and cell counts fixed."""
@@ -1123,6 +1168,7 @@ class BlockOptOp:
         return Score(0.5, [f"{bs.n_blocks} blocks with fine grids: vertices, edge curves and grading can be optimised"])
 
     def apply(self, bs, geo, params, ctx):
+        emit_baseline(ctx, bs)
         p = dict(params)
         for k in ("dofs", "local_dofs"):
             if k in p and isinstance(p[k], str):
@@ -1130,6 +1176,8 @@ class BlockOptOp:
         threads = int(p.pop("threads") or getattr(ctx, "cores", 0) or 0) or None
         out, rep = run(bs, p, verbose=True, threads=threads, workspace=ctx.workspace)
         rep.pop("log", None)
+        if rep.get("trace") or out is not bs or rep["result"]["min_sj"] > rep["input"]["min_sj"]:
+            emit_progress(ctx, rep)          # vertices moved: show how min sJ rose, before the result step
         (ctx.workspace / "block_opt_report.json").write_text(json.dumps(rep, indent=1, default=float))
         ctx.decide("block_opt", "accepted" if rep["accepted"] else "kept input",
                    [f"mode {rep['mode']}: min sJ {rep['input']['min_sj']:.4f} -> {rep['result']['min_sj']:.4f}, inverted "

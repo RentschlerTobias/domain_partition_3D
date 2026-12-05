@@ -1,0 +1,41 @@
+id: block_vertex_optimization
+topic: meshing
+applies_to: [mesh]
+title: "block_opt: raising the worst-corner scaled Jacobian at fixed block count"
+explanation: |
+  The block count and the block topology of a multi-block hexahedral mesh are fixed once the
+  blocking is chosen; what remains free are the positions of the block vertices (corner
+  points), the curves of the block edges and the grading along them. block_opt moves exactly
+  those degrees of freedom and nothing else: the cell counts, the block connectivity and the
+  CAD attachments stay as they are.
+
+  Every block vertex is constrained to its home: interior vertices may move freely, edge
+  vertices slide on their CAD curve, surface vertices on their CAD surface, and periodic
+  vertex pairs move together so the periodic interface stays conforming. The objective is a
+  mesh-quality metric (scaled Jacobian, gamma, mu2) of the fine grid produced by transfinite
+  interpolation from the block skeleton; the optimiser raises the worst corner first, so the
+  minimum scaled Jacobian (min_sj) is the metric to watch.
+
+  A negative corner Jacobian of a concave corner is a concave cell, not an inverted one; only
+  the 24-tetrahedra centroid test decides inversion. Optimisation therefore guards min_sj and
+  the inverted count together, and it never changes the block count - block_opt improves a
+  given blocking, it does not create it.
+equations:
+  - "min_sj = min over all cells and corners of the scaled Jacobian J_s of the corner"
+  - "J_s = (a x b) . n_hat / (|a| |b|) with a, b the two edge vectors at the corner"
+  - "inverted: any of the 24 centroid tetrahedra has non-positive volume (not merely J_s < 0)"
+  - "objective: max over vertex moves of min_sj, subject to CAD and periodic constraints"
+rule: |
+  Run block_opt on the filled block structure after the blocking is fixed: keep vertices on
+  their CAD curves / surfaces and periodic pairs coupled, optimise until min_sj stops improving
+  or the time budget ends, and accept the result only when the inverted count stays 0 and
+  min_sj does not drop below the input and below 0.05. Report min_sj before and after.
+questions:
+  - "What exactly moves during block_opt, and what is guaranteed to stay fixed?"
+  - "Why can a cell with a negative corner scaled Jacobian still be valid?"
+  - "How do CAD curve and surface constraints restrict vertex moves?"
+  - "Why is min_sj (not the mean scaled Jacobian) the number to report?"
+check:
+  value: "metrics.min_sj"
+  min: 0.05
+level: intermediate

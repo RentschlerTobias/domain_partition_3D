@@ -66,8 +66,9 @@ def face_labels(path, n_faces: int | None = None) -> list[str]:
                 labels[int(r.get("index", i))] = str(r.get("label") or r.get("role") or "unknown")
         else:
             labels = [str(x) for x in rows]
-    elif isinstance(d, dict) and "face_roles" in d:
-        labels = [str(x) for x in d["face_roles"]]
+    elif isinstance(d, dict) and ("flow_roles" in d or "face_roles" in d):
+        flow = d.get("flow_roles")
+        labels = [str(x) for x in (flow if isinstance(flow, list) and flow else d.get("face_roles") or [])]
     elif isinstance(d, list):
         labels = [str(x) for x in d]
     elif isinstance(d, dict) and d and all(isinstance(v, list) for v in d.values()):

@@ -11,9 +11,11 @@ Install notes and facts per backend: docs/backends.md.
 from __future__ import annotations
 
 import functools
+import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 BACKENDS = {
@@ -35,8 +37,55 @@ BACKENDS = {
 }
 
 
-def _occ_python():
-    return os.environ.get("HEXDP_OCC_PYTHON", "/opt/venv-dtoo/bin/python")
+# Interpreter of the legacy dtOO environment (pythonocc-core + dtOO) and the sandbox's own environment.
+_OCC_LEGACY_PYTHON = "/opt/venv-dtoo/bin/python"
+_OCC_SANDBOX_PYTHON = "/sandbox/envs/hydroai/.pixi/envs/default/bin/python"
+
+
+def _is_executable(path) -> bool:
+    return Path(path).is_file() and os.access(path, os.X_OK)
+
+
+def _current_python_imports_occ() -> bool:
+    """Whether the running interpreter already has pythonocc-core (``OCC.Core.TopoDS``) importable."""
+    try:
+        if importlib.util.find_spec("OCC.Core.TopoDS") is None:
+            return False
+    except Exception:                                                  # noqa: BLE001 - missing parent package
+        return False
+    try:
+        import OCC.Core.TopoDS                                          # noqa: F401
+    except Exception:                                                  # noqa: BLE001 - missing shared libs, ABI
+        return False
+    return True
+
+
+def _occ_python() -> str:
+    """The Python interpreter that can ``import OCC.Core.TopoDS`` (needed by the CAD ``occ=True`` stages).
+
+    ``$HEXDP_OCC_PYTHON`` wins (and is named if it is not there); then this interpreter, if pythonocc-core is
+    already installed in it; then the sandbox interpreter; then the legacy dtOO environment. Raises RuntimeError
+    rather than handing subprocess a path that does not exist.
+    """
+    given = os.environ.get("HEXDP_OCC_PYTHON")
+    if given:
+        if _is_executable(given):
+            return given
+        raise RuntimeError(f"$HEXDP_OCC_PYTHON={given}: not an executable python interpreter")
+    if _current_python_imports_occ():
+        return sys.executable
+    for candidate in (_OCC_SANDBOX_PYTHON, _OCC_LEGACY_PYTHON):
+        if _is_executable(candidate):
+            return candidate
+    raise RuntimeError(
+        "no Python interpreter with pythonocc-core (OCC.Core) found: this interpreter "
+        f"({sys.executable}) cannot import OCC.Core.TopoDS, and neither {_OCC_SANDBOX_PYTHON} nor "
+        f"{_OCC_LEGACY_PYTHON} exists; set $HEXDP_OCC_PYTHON to a Python that imports OCC.Core.TopoDS")
+
+
+def _dtoo_python() -> str:
+    """The interpreter for the dtOO runner (the dtOO build's Python also carries pythonocc-core)."""
+    return os.environ.get("HEXDP_OCC_PYTHON") or _OCC_LEGACY_PYTHON
 
 
 @functools.lru_cache(maxsize=None)
@@ -61,9 +110,15 @@ def _probe(name: str) -> dict:
                             "instead (e.g. a build with extra AlgoHex flags)")
         return out
     if name in ("occ", "dtoo"):
-        py = _occ_python()
-        if not Path(py).exists():
-            return {"ok": False, "why": f"no OCC python at {py} ($HEXDP_OCC_PYTHON)"}
+        if name == "occ":
+            try:
+                py = _occ_python()
+            except RuntimeError as exc:
+                return {"ok": False, "why": str(exc)}
+        else:
+            py = _dtoo_python()
+            if not Path(py).exists():
+                return {"ok": False, "why": f"no OCC python at {py} ($HEXDP_OCC_PYTHON)"}
         mod = "OCC.Core.TopoDS" if name == "occ" else "dtOOPythonSWIG"
         env = dict(os.environ, LD_LIBRARY_PATH=os.environ.get("HEXDP_OCC_LD_LIBRARY_PATH", "/dtOO-install/lib")
                    + os.pathsep + os.environ.get("LD_LIBRARY_PATH", ""))

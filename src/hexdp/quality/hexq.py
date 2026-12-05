@@ -61,3 +61,37 @@ def summary(P, H):
             "concave": int(c["concave"].sum()), "ok": int(c["ok"].sum()),
             "min_sj": float(c["sj"].min()), "p05_sj": float(np.percentile(c["sj"], 5)),
             "mean_sj": float(c["sj"].mean()), "min_volume": float(c["volume"].min())}
+
+
+def structure_quality(bs, chunk: int = 20000) -> dict:
+    """Quality of a whole `BlockStructure` for stage payloads, trace metrics and `mesh.json`.
+
+    Filled blocks are measured on their fine cells, unfilled ones on their straight coarse hexes.
+    ``min_sj`` / ``mean_sj`` are the min / mean of the per-cell worst-corner scaled Jacobian,
+    ``inverted`` counts cells failing the 24-centroid-tet test (see `classify`) and ``per_block`` holds
+    the worst corner scaled Jacobian and the inversion flag per block. Cells are classified in chunks
+    so a multi-million-cell fill stays small in memory.
+    """
+    from hexdp.core.blockstructure import grid_cells
+
+    filled = bool(bs.grids) and bs.fine_points is not None and len(bs.grids) == len(bs.blocks)
+    P = np.asarray(bs.fine_points if filled else bs.points, float)
+    per, sjs, inv_total = [], [], 0
+    for b, c8 in enumerate(bs.blocks):
+        H = grid_cells(bs.grids[b]) if filled else np.asarray([list(map(int, c8))], int)
+        if not len(H):
+            per.append({"sj": 1.0, "inverted": False})
+            continue
+        parts, inv_b = [], False
+        for i in range(0, len(H), chunk):
+            c = classify(P, H[i:i + chunk])
+            parts.append(c["sj"])
+            inv_b = inv_b or bool(c["inverted"].any())
+            inv_total += int(c["inverted"].sum())
+        sj = np.concatenate(parts) if parts else np.zeros(0)
+        per.append({"sj": float(sj.min()) if sj.size else 1.0, "inverted": inv_b})
+        sjs.append(sj)
+    all_sj = np.concatenate(sjs) if sjs else np.zeros(0)
+    return {"blocks": int(len(bs.blocks)), "min_sj": float(all_sj.min()) if all_sj.size else 1.0,
+            "mean_sj": float(all_sj.mean()) if all_sj.size else 1.0, "inverted": int(inv_total),
+            "per_block": per}

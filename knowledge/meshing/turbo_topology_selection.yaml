@@ -1,0 +1,52 @@
+id: turbo_topology_selection
+topic: meshing
+applies_to: [mesh]
+title: "Block topology templates around a turbo blade (c5, o4w, o4, h6)"
+explanation: |
+  A structured hexahedral mesh of one blade passage is built from a 2D block template on every
+  span layer, lifted from hub to shroud. The template decides how many blocks surround the blade
+  and how the boundary layers are resolved.
+
+  c5 (C-grid, 5 blocks): an O-grid wraps the blade and is closed by a wake cut at the trailing
+  edge, so the grid lines leave the trailing edge perpendicular to the wake; four outer blocks
+  fill the passage up to the periodic interfaces. This is the template of choice for thin,
+  loaded blades with a clear wake, because the near-wall grid follows the suction and pressure
+  side with a constant first-cell height.
+
+  o4w (O4W, 4 blocks): one O-grid around the blade plus one wake block downstream of the
+  trailing edge. The wake block spans the two shear layers without the C-grid's outer top
+  block, which gives a smoother transition from the blade surface into the wake at the price of
+  a slightly less orthogonal trailing-edge grid.
+
+  o4 (O4, 4 blocks): a single O-grid around the blade with no wake block. The cheapest
+  topology that is still fully block-structured; the wake is only resolved by the O-grid, so
+  it suits blades with thick trailing edges or when the wake is not the focus.
+
+  h6 (H6, 6 blocks): H-blocks fill the passage around the blade without any O-grid. Every face
+  is a bounding-box face, which keeps the block graph simple and the blocks very regular, but
+  the grid lines run at an angle to the leading-edge stagnation point and to the boundary layer
+  unless the blade is very blunt.
+
+  Choosing between them is a trade-off: an O-type wrap resolves the stagnation point and the
+  boundary layer with near-orthogonal lines (good y+ behaviour, good leading- and trailing-edge
+  resolution), while H-type blocks are more robust and easier to make periodic. The wake cut
+  ("cut") decides where the two sides of the wake meet downstream of the trailing edge.
+equations:
+  - "y+ = u_tau * y_1 / nu, first cell height y_1 from the target y+"
+  - "orthogonality: angle between the wall normal and the first grid line, target >= 80 deg"
+  - "trailing-edge resolution: n_te cells across the wake cut (turbo_passage parameter n_te)"
+rule: |
+  Pick c5 when the wake and the boundary layer dominate (thin blades, high loading); pick o4w
+  when the wake matters but the C-grid's outer block distorts the passage; pick o4 for thick
+  trailing edges or wake-independent studies; pick h6 for blunt blades or maximum robustness.
+  The template must give 0 inverted cells and min_sj >= 0.05 after the layer stacking, and the
+  wake cut must stay inside the passage of the periodic interface.
+questions:
+  - "Why does an O-grid around the blade resolve the leading-edge stagnation point better than H-blocks?"
+  - "What does the wake cut of the c5 template geometrically separate, and where is it placed?"
+  - "When is o4w a better compromise than c5?"
+  - "How many 2D blocks does each of the templates c5, o4w, o4 and h6 have?"
+check:
+  value: "metrics.min_sj"
+  min: 0.05
+level: intermediate

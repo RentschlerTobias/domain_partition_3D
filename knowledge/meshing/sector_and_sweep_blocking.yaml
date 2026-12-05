@@ -1,0 +1,46 @@
+id: sector_and_sweep_blocking
+topic: meshing
+applies_to: [mesh]
+title: "Sector, sweep and phi_sweep blockings for bladeless passages"
+explanation: |
+  Not every hydraulic passage has a blade. Draft tubes, diffusers and ring diffusers are
+  bladeless, and their blockings come from the flow path rather than from a blade template.
+
+  turbo_sector builds one periodic sector of an axisymmetric passage: a wedge between two
+  periodic (rotational) interfaces, blocked in the meridional plane and swept in the
+  circumferential direction. It suits ring diffusers and annular cavities where the geometry
+  repeats over a pitch angle and a conforming periodic interface is wanted.
+
+  sweep extrudes a 2D blocking along a sweep path (for example the centreline of a draft tube),
+  optionally with grading towards the walls. It is the natural blocking for s-shaped diffusers
+  and elbow draft tubes: the 2D cross-sections follow the path, so the grid lines stay aligned
+  with the dominant flow direction.
+
+  phi_sweep is the 2.5D variant: the sweep path is a circumferential revolution (a phi line
+  about the axis), so the 2D meridional blocking is swept in the circumferential direction
+  with an optional pitch grading. It is the fast, robust blocking for axisymmetric ring
+  diffusers and cavities where the meridinal section does not change along phi.
+
+  All three produce fully block-structured hex meshes with the same contracts as the blade
+  templates: one 2D layout per station, layers along the sweep direction, conforming
+  periodic interfaces where applicable, and the same quality gate on the fine mesh.
+equations:
+  - "sector pitch: theta_p = 2*pi / Z_sector for a sector count Z_sector"
+  - "sweep: x(i, j, k) = TFI of the 2D block at station k along the sweep path s_k"
+  - "phi_sweep: x(i, j, phi) = x_2D(m, r) swept over phi in [phi_0, phi_1]"
+  - "gate: min_sj >= 0.05, inverted == 0 on the fine grid"
+rule: |
+  Use turbo_sector for periodic annular sectors (ring diffusers, cavities), sweep for
+  centreline-following diffusers (draft tubes, elbows) and phi_sweep for axisymmetric
+  meridional sections swept circumferentially. Keep the 2D block layouts valid at every
+  station, grade the sweep direction towards the walls, and gate the result with
+  min_sj >= 0.05 and 0 inverted cells.
+questions:
+  - "When is a sector blocking the right choice instead of a full 360-degree mesh?"
+  - "What distinguishes sweep from phi_sweep geometrically?"
+  - "Why do draft tubes favour a centreline-following sweep?"
+  - "Which quality gate do the bladeless blockings share with the blade templates?"
+check:
+  value: "metrics.min_sj"
+  min: 0.05
+level: intermediate

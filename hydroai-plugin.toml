@@ -1,0 +1,30 @@
+name = "hexdp"
+version = "0.1.0"
+stage = "mesh"
+description = "Structured multi-block hexahedral domain partitioning (turbo_passage, turbo_sector, sweep, phi_sweep, block_opt, block_collapse)"
+knowledge_dir = "knowledge/meshing"
+exclude_strategies = ["algohex"]
+
+[[panes]]
+id = "mesh"
+label = "Meshing"
+stage = "mesh"
+
+[io]
+reads = ["runs/*/geom.json", "runs/*/components/*/passage.brep", "runs/*/components/*/roles.json"]
+writes = ["runs/*/mesh.json", "runs/*/trace.jsonl", "runs/*/stages/*.web.json"]
+
+[[commands]]
+id = "describe_strategies"
+label = "Describe Meshing Strategies"
+run = "hexdp plugins strategies --describe"
+
+[[commands]]
+id = "describe_ops"
+label = "Describe Block Operations"
+run = "hexdp plugins ops --describe"
+
+[[commands]]
+id = "run"
+label = "Run Multi-Block Meshing"
+run = "hexdp run {case_yaml} --fresh"

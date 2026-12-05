@@ -1,0 +1,50 @@
+id: dual_sheet_collapse
+topic: meshing
+applies_to: [mesh]
+title: "Dual-sheet collapse: removing whole block sheets with a guarded beam search"
+explanation: |
+  In a hexahedral block structure every block edge belongs to a dual sheet: the set of edges
+  that are parallel to it inside their blocks and connected through shared faces. A dual sheet
+  is a chord of the block graph. Removing a whole sheet - all blocks of the sheet merge along
+  the direction of their sheet edges - reduces the block count without changing the topology
+  of the remaining blocks: it is the only topological simplification that keeps a hex mesh a
+  hex mesh.
+
+  Which sheets may go is decided against the CAD, because a sheet that carries a CAD face,
+  curve or point cannot be removed without losing the geometry. block_collapse classifies all
+  nodes, edges and faces against the exact CAD, and for each candidate sheet it re-fits the
+  collapsed blocks with transfinite interpolation. A candidate survives only if every guard
+  holds:
+
+    topology   - every CAD entity keeps its blocks,
+    min_sj     - the scaled Jacobian of the re-fitted mesh stays above the sj_floor (e.g. 0.05),
+    h_rev / h_fwd / h1 - the TFI edge and surface resolutions stay in bounds,
+    Hausdorff  - the deviation between the re-fitted faces and the CAD stays within htol of the
+                 baseline re-fit.
+
+  Since collapses interact - removing one sheet changes the neighbours - the search explores
+  sequences of collapses with a beam search: keep the best `width` partial results per depth up
+  to `depth` collapses, evaluate each candidate, and return the best admissible sequence. The
+  report records every checked, collapsed and rejected candidate, the block count and min_sj
+  before and after each step of the winning path, and the marked sheet faces plus the dual
+  loop through the sheet's member blocks for the UI.
+equations:
+  - "block count after k collapses: B_k = B_0 - sum_{i=1..k} |sheet_i|"
+  - "guard: min_sj(re-fit) >= sj_floor and Hausdorff(re-fit, CAD) <= h_rev + htol"
+  - "beam: at depth d keep the best W partial collapse sequences (width W, max depth D)"
+  - "dual sheet: the connected set of block edges parallel through shared faces (a chord)"
+rule: |
+  Only remove a dual sheet when every CAD entity keeps its blocks, the re-fitted mesh keeps
+  min_sj >= sj_floor (>= 0.05) and 0 inverted cells, and the Hausdorff deviation from the CAD
+  stays within the allowed increase over the baseline re-fit. Prefer the collapse sequence
+  with the fewest blocks among those that pass all guards; report blocks and min_sj before and
+  after, and show which candidates were rejected and why.
+questions:
+  - "What is a dual sheet of a hex block structure, and what does collapsing it do to the blocks?"
+  - "Why can a sheet that carries a CAD face never be removed?"
+  - "Which guards decide between an admissible and a rejected candidate collapse?"
+  - "Why is a beam search needed instead of greedily removing the largest sheet first?"
+check:
+  value: "metrics.min_sj"
+  min: 0.05
+level: advanced

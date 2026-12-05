@@ -1,0 +1,41 @@
+id: scaled_jacobian_gate
+topic: meshing
+applies_to: [mesh]
+title: "Scaled Jacobian and the 24-tetrahedra inversion test"
+explanation: |
+  The scaled Jacobian measures the corner quality of a hex cell independent of its size: at a
+  corner with the two edge vectors a and b lying in the face and c along the diagonal,
+
+    J_s = (a x b) . c_hat / (|a x b| |c|) * |a x b| / (|a x b|)  simplified as
+    J_s = det[a, b, c] / (|a| |b| |c|),
+
+  normalised to [-1, 1]. The minimum of J_s over the 8 corners (min_sj) is the worst corner of
+  the cell; the mesh metric min_sj is the worst corner of the whole mesh. min_sj = 1 is a unit
+  cube, min_sj = 0 is a degenerate (flat) corner, min_sj < 0 is a folded corner.
+
+  A negative corner Jacobian alone does not prove an inverted cell: a concave corner has a
+  negative scaled Jacobian while the cell is still valid. The reliable test splits the hex into
+  24 tetrahedra around the cell centroid and checks all their signed volumes; the cell is
+  inverted if any of them is non-positive. hexdp reports inverted as the number of cells that
+  fail this test, and concave as the number of concave (but valid) cells.
+
+  hydroAI gates every meshing result on min_sj >= 0.05 and inverted == 0: below 0.05 the
+  transfinite interpolation and the finite-volume discretisation start to lose accuracy, and
+  an inverted cell breaks the solver outright.
+equations:
+  - "J_s(corner) = det[a, b, c] / (|a| |b| |c|), scaled to [-1, 1]"
+  - "min_sj = min over all cells and all 8 corners of J_s"
+  - "inverted == 0: every one of the 24 centroid tetrahedra of every cell has positive volume"
+  - "gate: metrics.min_sj >= 0.05 and metrics.inverted == 0"
+rule: |
+  Accept a hex mesh only when min_sj >= 0.05 and the 24-tetrahedra test reports 0 inverted
+  cells; report min_sj, the mean scaled Jacobian and the inverted count of the final mesh.
+questions:
+  - "What is the difference between a concave corner and an inverted cell?"
+  - "Why is the scaled Jacobian normalised to [-1, 1] and not to cell size?"
+  - "How many tetrahedra does the centroid inversion test split a hex cell into?"
+  - "Why is the hydroAI acceptance threshold min_sj >= 0.05?"
+check:
+  value: "metrics.min_sj"
+  min: 0.05
+level: basic

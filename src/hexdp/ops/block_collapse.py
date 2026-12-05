@@ -26,6 +26,7 @@ import sys, os, json, time, argparse, collections, math, itertools
 import numpy as np
 from multiprocessing import get_context
 from hexdp.ops.bstruct import *
+from hexdp.core.blockstructure import FACE_CORNERS
 
 
 class Reject(Exception):
@@ -894,6 +895,39 @@ def node_pos(st):
     return pos
 
 
+def sheet_viz(st, s, max_quads=64):
+    """Educational geometry of one dual sheet: up to ``max_quads`` representative quads (the two block
+    faces each member block's sheet edges run between, i.e. where the sheet enters / leaves the block)
+    and a dual-loop polyline through the member block centroids. Coarse CAD coordinates."""
+    pos = st["_pos"] if st.get("_pos") is not None else node_pos(st)
+    quads = []
+    for b, ax in s["members"]:
+        c8 = st["c8s"][b]
+        for side in (0, 1):
+            quads.append([[float(x) for x in pos[int(c8[i])]] for i in FACE_CORNERS[(ax, side)]])
+    cen = np.array([np.mean([pos[int(i)] for i in st["c8s"][b]], axis=0) for b, _ in s["members"]]) \
+        if s["members"] else np.zeros((0, 3))
+    loop = []
+    if len(cen):
+        left, order = set(range(1, len(cen))), [0]         # a polyline through every member block
+        while left:
+            j = min(left, key=lambda k: float(np.linalg.norm(cen[k] - cen[order[-1]])))
+            left.remove(j)
+            order.append(j)
+        loop = [[float(x) for x in cen[i]] for i in order]
+    return {"n": len(s["members"]), "quads": quads[:max_quads], "dual_loop": loop}
+
+
+def match_sheet(st, origin):
+    """The sheet of ``st`` whose member blocks carry exactly the given origins (a beam-path entry names
+    its collapsed sheet by the origins of its member blocks)."""
+    want = sorted(origin)
+    for s in sheets_of(st["c8s"]):
+        if sorted(st["origin"][b] for b, _ in s["members"]) == want:
+            return s
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--vtk", required=True); ap.add_argument("--cad", required=True); ap.add_argument("--out", required=True)
@@ -1046,18 +1080,35 @@ def main():
             if (ev["blocks"], -ev["min_sj"]) < (best[0]["blocks"], -best[0]["min_sj"]):
                 best = (ev, ch)
         say(f"[beam] depth {depth + 1}: {len(cand)} admissible, beam {[(e['blocks'], round(e['min_sj'], 3)) for e, _ in beam]}, best {best[0]['blocks']}")
+    chain, c = [], best[1].get("_parent")          # the states between the input and the best one, in order
+    while c is not None and c is not st1:
+        chain.append(c)
+        c = c.get("_parent")
+    chain.reverse()                                # state after collapse 1, 2, ... (exclusive of best)
+    sheet_geoms = {"sheets": [], "path": []}       # educational viz: sheet quads + dual loops, coarse CAD
+    try:
+        sheet_geoms["sheets"] = [dict(id=i, **sheet_viz(st0, s)) for i, s in enumerate(sheets0)]
+        for k, ent in enumerate(best[1]["path"], 1):
+            parent = st1 if k == 1 else chain[k - 2]
+            s = match_sheet(parent, ent["sheet_origin"])
+            g = dict(step=k, variant=ent["variant"], sheet_origin=ent["sheet_origin"])
+            g.update(sheet_viz(parent, s) if s is not None else dict(n=0, quads=[], dual_loop=[]))
+            sheet_geoms["path"].append(g)
+    except Exception as e:
+        say("[viz] sheet geometry not built:", e)
     json.dump(dict(baseline=base, input=st_in_q, sheets=inv, records=records, best=best[0], best_path=best[1]["path"],
+                   sheet_geoms=sheet_geoms,
                    guard=dict(sj_floor=a.sj_floor, floor=floor_note, h_rev=hrev_c, h_fwd=hfwd_c, h=a.h, h1=[h1lo, h1hi],
                               rev_relative=a.rev_relative), args=vars(a)),
               open(f"{a.out}/records.json", "w"), indent=1, default=str)
+    try:
+        json.dump(sheet_geoms, open(f"{a.out}/sheets_viz.json", "w"), indent=1, default=str)
+    except Exception as e:
+        say("[viz] sheets_viz.json not written:", e)
     write_state(f"{a.out}/baseline_h{a.h}", st1, base, cad)
     if best[1] is not st1:
         write_state(f"{a.out}/best_h{a.h}", best[1], best[0], cad)
-        chain, c = [], best[1].get("_parent")          # the states between the input and the best one, in order
-        while c is not None and c is not st1:
-            chain.append(c)
-            c = c.get("_parent")
-        for k, c in enumerate(reversed(chain), 1):
+        for k, c in enumerate(chain, 1):
             write_state(f"{a.out}/path{k}_h{a.h}", c, c.get("_ev"), cad, tfi=False)
     say(f"[done] best {best[0]['blocks']} blocks via {len(best[1]['path'])} collapses; {time.time() - T0:.0f}s")
 

@@ -74,6 +74,43 @@ class Decision:
     time: float = field(default_factory=time.time)
 
 
+# knowledge cards (knowledge/meshing/*.yaml) that explain the pipeline methods in the UI
+_KNOWLEDGE_BY_METHOD = {
+    "turbo_passage": "turbo_topology_selection",
+    "turbo_sector": "sector_and_sweep_blocking",
+    "sweep": "sector_and_sweep_blocking",
+    "cgrid": "sector_and_sweep_blocking",
+    "phi_sweep": "sector_and_sweep_blocking",
+    "block_opt": "block_vertex_optimization",
+    "gate_block_opt": "scaled_jacobian_gate",
+    "block_collapse": "dual_sheet_collapse",
+}
+
+
+def default_knowledge_for(method: str, label: str = "") -> str | None:
+    """Knowledge card id (knowledge/meshing/<id>.yaml) that explains a pipeline step by default;
+    steps pass their own ``knowledge`` when a more specific card fits (e.g. wake cut vs. topology)."""
+    return _KNOWLEDGE_BY_METHOD.get(method)
+
+
+def _trace_scan(path: Path) -> int:
+    """Highest ``seq`` (or the line count) of an existing trace.jsonl: the next event continues it, so
+    an earlier producer of the same run (axmach) and hexdp share one numbering."""
+    seq = 0
+    try:
+        for i, line in enumerate(path.read_text().splitlines(), 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                seq = max(seq, int(json.loads(line).get("seq", 0)), i)
+            except Exception:  # noqa: BLE001 - a foreign line still occupies a sequence slot
+                seq = max(seq, i)
+    except OSError:
+        pass
+    return seq
+
+
 @dataclass
 class Context:
     """What a plugin may use while it runs: its own work directory, a core budget, a time limit and
@@ -87,10 +124,15 @@ class Context:
     decisions: list[Decision] = field(default_factory=list)
     started: float = field(default_factory=time.monotonic)
     steps: list[dict] = field(default_factory=list)
+    run_id: str = ""                          # trace.jsonl run id ("" = the workspace directory name)
+    trace_path: Path | None = None            # trace.jsonl target (None = <workspace>/trace.jsonl)
+    _trace_seq: int | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         self.workspace = Path(self.workspace)
         self.workspace.mkdir(parents=True, exist_ok=True)
+        if self.trace_path is not None:
+            self.trace_path = Path(self.trace_path)
 
     def stage_timeout(self) -> float | None:
         """Time left for the next stage: timeout_s is the limit of the whole job, not of each stage."""
@@ -106,15 +148,55 @@ class Context:
     def decide(self, stage: str, choice: str, reasons, alternatives: dict[str, float] | None = None) -> None:
         self.decisions.append(Decision(stage, choice, list(reasons), dict(alternatives or {})))
 
+    def emit_trace(self, event: str, *, title: str = "", stage: str = "mesh", metrics: dict | None = None,
+                   view: dict | None = None, detail: dict | None = None, knowledge: str | None = None) -> dict | None:
+        """Append one real-time event to `trace.jsonl` (hydroAI trace contract v1).
+
+        The UI tails this file (SSE) while the run computes and replays the very same file later, so
+        one line = one event: ``{"v": 1, "seq": seq, "t": time.time(), "run_id": ..., "stage": stage,
+        "event": event, "title": ..., "metrics": ..., "view": ..., "detail": ..., "knowledge": ...}``.
+        `seq` counts up per file and continues numbering left by an earlier producer (e.g. `axmach`
+        wrote events 1..4 to the same trace.jsonl, hexdp continues at 5). `knowledge` names the
+        knowledge card (knowledge/meshing/<id>.yaml) that explains the event. Returns the written
+        record, or None; a failure here never stops the run (it becomes a decision note)."""
+        try:
+            path = self.trace_path or (Path(self.workspace) / "trace.jsonl" if self.workspace else None)
+            if path is None:
+                return None
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if self._trace_seq is None:
+                self._trace_seq = _trace_scan(path)
+            self._trace_seq += 1
+            rec = {"v": 1, "seq": self._trace_seq, "t": time.time(),
+                   "run_id": self.run_id or Path(self.workspace).name, "stage": stage, "event": event,
+                   "title": title or event, "metrics": metrics or {}, "view": view, "detail": detail or {},
+                   "knowledge": knowledge}
+            with open(path, "a") as fh:
+                fh.write(json.dumps(rec, default=float) + "\n")
+                fh.flush()
+            return rec
+        except Exception as exc:  # noqa: BLE001 - trace I/O must never break the run
+            self.decide("trace", f"event {event} not written", [f"{type(exc).__name__}: {exc}"])
+            return None
+
     def step(self, method: str, label: str, blocks: BlockStructure | None = None, files=(), note: str = "",
-             quads: tuple | None = None) -> None:
-        """Record one step of the workflow for a step-by-step view (only with save_stages = "blocks").
+             quads: tuple | None = None, *, title: str = "", metrics: dict | None = None,
+             sheet_highlight: dict | None = None, knowledge: str | None = None) -> None:
+        """Record one step of the workflow (only with save_stages = "blocks"), for the stage view and the trace.
 
         Writes below ``stages/`` with a running number NN: ``NN_<method>_<label>.json`` (the block structure) and
         ``NN_<method>_<label>.vtk`` (coarse blocks + curved edges) when ``blocks`` is given; ``quads`` =
         (points, quads[, block ids]) a 2D layout as VTK; ``files``: existing files of the method (e.g. its own VTKs
         of a section layout), linked (or copied) as ``NN_<method>_<label>__<name>``. ``stages/index.json`` lists the
-        steps in order. A failure here never stops the run (it becomes a decision note)."""
+        steps in order. Alongside the ParaView stages the browser payload ``NN_<method>_<label>.web.json``
+        (hydroai.stage_web/v1: block edges, boundary faces by role, per-block sj, sheet highlights) is
+        written and named in ``rec["web"]`` - and in ``rec["files"]`` for educational steps (ones that
+        pass ``title`` / ``metrics`` / ``knowledge`` / ``sheet_highlight``), so the legacy file lists of
+        plain steps stay unchanged. Every step also emits one real-time ``trace.jsonl`` event
+        ``<method>.<label>`` (see `emit_trace`): ``title`` / ``metrics`` / ``knowledge`` enrich it;
+        ``sheet_highlight`` marks dual-sheet faces and the dual loop of e.g. a block_collapse candidate.
+        A failure here never stops the run (it becomes a decision note)."""
         if self.save_stages in ("off", "", None):
             return
         import shutil
@@ -149,8 +231,28 @@ class Context:
                 except OSError:
                     shutil.copy2(src, dst)
                 rec["files"].append(dst.name)
+            web = None
+            try:
+                from hexdp.io.stage_web import write_stage_web
+
+                payload = write_stage_web(d / f"{stem}.web.json", n, method, label, blocks=blocks, quads=quads,
+                                          files=files, sheet_highlight=sheet_highlight)
+                if payload is not None:
+                    web = f"stages/{stem}.web.json"
+                    rec["web"] = web
+                    if title or metrics or knowledge or sheet_highlight is not None:
+                        rec["files"].append(f"{stem}.web.json")
+            except Exception as exc:  # noqa: BLE001 - a view must never break the run
+                self.decide("stages", f"web payload {method} {label} not saved", [f"{type(exc).__name__}: {exc}"])
             self.steps.append(rec)
             (d / "index.json").write_text(json.dumps(self.steps, indent=1))
+            step_metrics = dict(metrics or {})
+            if blocks is not None:
+                step_metrics.setdefault("blocks", int(blocks.n_blocks))
+            self.emit_trace(f"{method}.{label}", title=title or f"{method}: {label}", metrics=step_metrics,
+                            view={"stage_web": web, "stage_json": f"stages/{stem}.json" if blocks is not None else None},
+                            detail={"method": method, "label": label, "note": note},
+                            knowledge=knowledge or default_knowledge_for(method, label))
         except Exception as exc:  # noqa: BLE001 - a view must never break the run
             self.decide("stages", f"step {method} {label} not saved", [f"{type(exc).__name__}: {exc}"])
 

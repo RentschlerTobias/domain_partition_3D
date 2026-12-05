@@ -2,8 +2,9 @@
 
 The plugins wrap the migrated scripts without changing their numerics: each stage runs as
 ``python -m <module> <args>`` with the job's working directory, CPU list (taskset), thread count and
-timeout, and its output goes to a log file in the workspace. Stages that need pythonOCC run in the
-dtOO environment (``HEXDP_OCC_PYTHON``, ``HEXDP_OCC_LD_LIBRARY_PATH``).
+timeout, and its output goes to a log file in the workspace. Stages that need pythonOCC run in the interpreter
+``hexdp.backends`` picks (``$HEXDP_OCC_PYTHON``, else one that already imports ``OCC.Core``), with
+``HEXDP_OCC_LD_LIBRARY_PATH`` added.
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ import hexdp
 from hexdp.contracts import Context
 
 SRC = str(Path(hexdp.__file__).resolve().parents[1])
-OCC_PYTHON = os.environ.get("HEXDP_OCC_PYTHON", "/opt/venv-dtoo/bin/python")
 OCC_LD = os.environ.get("HEXDP_OCC_LD_LIBRARY_PATH", "/dtOO-install/lib")
 
 
@@ -29,7 +29,10 @@ class StageError(RuntimeError):
 def run_module(ctx: Context, module: str, args, log: str, *, cwd=None, threads: int = 1, occ: bool = False,
                env: dict | None = None) -> Path:
     """Run ``python -m module args`` and return the log path; raise StageError with the log tail on failure."""
-    python = OCC_PYTHON if occ else sys.executable
+    python = sys.executable
+    if occ:
+        from hexdp.backends import _occ_python        # lazy: a missing OCC interpreter must not break other stages
+        python = _occ_python()
     cmd = [python, "-m", module, *map(str, args)]
     if ctx.cpu_list and shutil.which("taskset"):
         cmd = ["taskset", "-c", ctx.cpu_list, *cmd]

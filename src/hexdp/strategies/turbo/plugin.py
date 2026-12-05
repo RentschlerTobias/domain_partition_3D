@@ -41,6 +41,79 @@ def _c5_options(value) -> dict:
     return dict(value) if isinstance(value, dict) else json.loads(value)
 
 
+# what each topology does around the blade, for the educational trace (knowledge: turbo_topology_selection)
+_TOPOLOGY_TEXT = {
+    "c5": "C-grid, 5 blocks: an O-grid wrapped around the blade, a wake cut at the trailing edge and 4 outer blocks",
+    "o4w": "O4W, 4 blocks: an O-grid around the blade plus a wake block downstream of the trailing edge",
+    "o4": "O4, 4 blocks: one O-grid around the blade without a wake block",
+    "h6": "H6, 6 blocks: H-blocks around the blade passage without an O-grid",
+}
+
+
+def _emit_roles_analysed(ctx, bs, info, topology):
+    """Educational trace: how the passage was read - pitch angle and blade count, the 1-passage periodic
+    interface periodic_a -> periodic_b, and the meridional (z, r) channel bounds (knowledge:
+    periodicity_and_wake_cut)."""
+    pitch = float(info.get("pitch_deg", 0.0))
+    blade_count = int(round(360.0 / abs(pitch))) if pitch else 0
+    tr = bs.interfaces[0].transform if bs.interfaces else {}
+    axis = np.asarray(tr.get("rotation_axis", (0.0, 0.0, 1.0)), float)
+    point = np.asarray(tr.get("axis_point", (0.0, 0.0, 0.0)), float)
+    d = np.asarray(bs.points, float) - point
+    z = d @ axis
+    r = np.linalg.norm(d - z[:, None] * axis[None, :], axis=1)
+    pm = info.get("periodic_match") or {}
+    ctx.emit_trace(
+        "turbo_passage.roles_analysed", title="Passage roles and periodicity analysed",
+        metrics={"pitch_deg": round(pitch, 6), "blade_count": blade_count,
+                 "n_layers": int(info.get("n_layers", 0)),
+                 "periodic_nodes_a": int(pm.get("nodes_a", 0)), "periodic_nodes_b": int(pm.get("nodes_b", 0)),
+                 "periodic_match_max_dist": float(pm.get("max_dist", 0.0))},
+        detail={"topology": topology, "template": _TOPOLOGY_TEXT.get(topology, ""),
+                "periodic_mapping": f"periodic_a -> periodic_b, rotation {-pitch:g} deg about the axis",
+                "meridional_bounds": {"z": [float(z.min()), float(z.max())],
+                                      "r": [float(r.min()), float(r.max())]},
+                "roles": {str(k): [str(t) for t in v] for k, v in (info.get("roles") or {}).items()},
+                "notes": list(info.get("notes", []))},
+        knowledge="periodicity_and_wake_cut")
+
+
+def _emit_span_stacking(ctx, info, params, topology):
+    """Educational trace: the span layers stack from hub to shroud with two-sided boundary-layer
+    clustering and Winslow elliptic smoothing (knowledge: span_layer_stacking)."""
+    ctx.emit_trace(
+        "turbo_passage.span_stacking",
+        title=f"Span layers stacked Hub -> Shroud ({topology.upper()})",
+        metrics={"n_span": int(params["n_span"]), "n_layers": int(info.get("n_layers", 0)),
+                 "span_first": bool(params["span_first"]), "bl_first": bool(params["bl_first"]),
+                 "smooth_iters": int(params["smooth_iters"]), "cells": int(info.get("cells", 0))},
+        detail={"topology": topology,
+                "stacking": f"{info.get('n_layers', 0)} layers stacked from hub to shroud: the 2D block "
+                            "layout is the same at every layer and is lifted along the span",
+                "clustering": f"two-sided boundary-layer clustering at hub and shroud (span_first "
+                              f"{bool(params['span_first'])}, bl_first {bool(params['bl_first'])})",
+                "smoothing": f"Winslow elliptic smoothing, {params['smooth_iters']} iterations",
+                "counts": dict(info.get("counts", {}) or {})},
+        knowledge="span_layer_stacking")
+
+
+def _emit_quality_gate(ctx, info, params, topology, best):
+    """Educational trace: the gate the chosen layout had to pass (0 inverted fine cells, min sJ >=
+    ``gate_sj``) (knowledge: scaled_jacobian_gate)."""
+    inverted = int(-best[0][1])
+    min_sj = float(best[0][2])
+    passed = bool(best[0][0]) and min_sj >= params["gate_sj"]
+    ctx.emit_trace(
+        "turbo_passage.quality_gate",
+        title=f"Layout gate: min sJ {min_sj:.4f} ({'passed' if passed else 'below gate'})",
+        metrics={"blocks": int(info.get("blocks", 0)), "min_sj": min_sj, "inverted": inverted,
+                 "gate_sj": float(params["gate_sj"])},
+        detail={"topology": topology, "layout": info.get("layout"),
+                "gate": f"min_sj >= {params['gate_sj']} with 0 inverted fine cells",
+                "passed": passed, "layouts_tried": list(info.get("layout_tries", []) or [])},
+        knowledge="scaled_jacobian_gate")
+
+
 class TurboPassageStrategy:
     """Periodic turbomachinery blade passage (hub, shroud, inlet, outlet, periodic pair, blade): blade-to-blade
     C-grid layers on surfaces of revolution stacked hub -> shroud, periodic faces conforming by construction."""
@@ -73,8 +146,8 @@ class TurboPassageStrategy:
         "wake_grading": ParamSpec(False, "c5: the blade-normal grading fades out along the wake cut"),
         "outer_side": ParamSpec("blend", "c5: outer side nodes blend (blade mu and uniform) or follow (the mu of the "
                                 "blade nodes they face, shifted to reach the inlet corner)", choices=("blend", "follow")),
-        "layouts": ParamSpec("custom", "comma list of c5 layouts (topology c5 only; o4w has no layouts) tried in "
-                             "order until one passes the gate, e.g. "
+        "layouts": ParamSpec("custom,periodic16,camber", "comma list of c5 layouts (topology c5 only; o4w has no "
+                             "layouts) tried in order until one passes the gate, e.g. "
                              "'custom,camber,periodic': custom = the options above; presets: main (= the defaults), "
                              "periodic (cut periodic, wake_grading, outer_side follow, n_te 32), periodic16 (the "
                              "same with n_te 16), camber (te_point camber, cut blend, wake_grading, outer_side follow, "
@@ -148,10 +221,14 @@ class TurboPassageStrategy:
                 best = (key, bs, info)
             if q["inverted"] == 0 and q["min_sj"] >= params["gate_sj"]:
                 break
+            if params["topology"] != "c5":      # the presets change c5 options only: one layout for o4w/o4/h6
+                break
         if best is None:
             raise RuntimeError(f"turbo_passage: no layout built: {tries}")
         _, bs, info = best
         info["layout_tries"] = tries
+        topology = params["topology"]
+        _emit_roles_analysed(ctx, bs, info, topology)
         for name, (X, blocks) in info.pop("_layers", {}).items():      # the chosen layout only
             Q, ids = [], []
             for b, (_, I) in enumerate(blocks):
@@ -159,8 +236,13 @@ class TurboPassageStrategy:
                 Q.append(q)
                 ids.append(np.full(len(q), b))
             ctx.step("turbo_passage", f"layer2d_{name}", quads=(X, np.vstack(Q), np.concatenate(ids)),
+                     title=f"Turbo {topology.upper()} 2D block layout ({info['layout']}, {name})",
+                     metrics={"blocks": len(blocks), "topology": topology},
+                     knowledge="turbo_topology_selection",
                      note=f"2D block layout of the {name} layer (layout {info['layout']}), the same for every layer; "
                           "the 3D blocks stack these layers from hub to shroud")
+        _emit_span_stacking(ctx, info, params, topology)
+        _emit_quality_gate(ctx, info, params, topology, best)
         if not best[0][0] or best[0][2] < params["gate_sj"]:
             bs.meta.setdefault("warnings", []).append(
                 f"turbo_passage: no layout passed the gate (0 inverted, min sJ >= {params['gate_sj']}); best "

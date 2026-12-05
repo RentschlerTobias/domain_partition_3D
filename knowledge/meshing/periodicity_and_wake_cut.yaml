@@ -1,0 +1,46 @@
+id: periodicity_and_wake_cut
+topic: meshing
+applies_to: [mesh]
+title: "Rotational periodicity and the wake cut of one passage"
+explanation: |
+  A turbomachinery row is meshed as one passage and repeated periodically. The interface
+  between passage A and passage B is conforming: the two interface faces carry the same nodes,
+  so a flow solver can pass fluxes across them without interpolation.
+
+  Rotational periodicity maps face A to face B by rotating about the machine axis. If the
+  passage pitch angle is theta_p and the blade count is Z, the rotation from A to B is
+
+    theta_B = theta_A - 2*pi / Z.
+
+  hexdp matches the periodic faces node by node and reports the maximum residual distance
+  (periodic_match.max_dist); conforming periodic meshes need it at machine precision.
+
+  The wake cut is the internal block face where the two sides of the blade wake meet
+  downstream of the trailing edge. It is not a physical boundary, but it must stay clear of
+  the blade and inside the passage. Its blending controls how the wake-side grid lines merge:
+
+    hermite  - cubic blending, smooth curvature of the grid lines through the cut,
+    periodic - periodic (cosine) blending across the cut,
+    blend    - linear blending between the two sides.
+
+  A 1-passage conforming interface (one passage, periodic on both sides) keeps the cell count
+  low while preserving the exact periodic geometry - the alternative, meshing several passages,
+  multiplies the cells without adding accuracy for a uniform row.
+equations:
+  - "theta_B = theta_A - 2*pi / Z"
+  - "periodic match: max_i |x_i^A - R(theta_B - theta_A) x_i^B| < 1e-12 (conforming)"
+  - "pitch angle theta_p = 2*pi / Z"
+rule: |
+  Mesh exactly one passage and map the two interface faces with the rotational periodicity of
+  the machine axis; the node correspondence must be 1:1 with max_dist at machine precision.
+  Place the wake cut behind the trailing edge inside the passage and blend it (hermite for a
+  smooth wake, periodic for symmetry-preserving rows, blend as the robust default).
+questions:
+  - "What is the rotation angle between two periodic passage interfaces of a Z-blade row?"
+  - "Why must the two periodic faces carry identical nodes, and how is that checked?"
+  - "What is the difference between a hermite and a periodic wake cut?"
+  - "Why is meshing only one passage not an approximation for a uniform row?"
+check:
+  value: "metrics.min_sj"
+  min: 0.05
+level: intermediate

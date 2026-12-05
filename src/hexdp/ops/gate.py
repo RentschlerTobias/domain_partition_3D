@@ -75,8 +75,12 @@ class GateBlockOptOp:
                 # which every tangential node move on a curved wall counts as a Hausdorff growth)
                 from hexdp.opt.surfaces import write_cad_npz
                 write_cad_npz(path, list(names), ctx.workspace / "cad_surfaces.npz", params["cad_size_rel"])
+            bs_in = bs
+            block_opt.emit_baseline(ctx, bs)     # educational stage: blocks / min sJ before the recovery
             out, r = block_opt.run(bs, p, verbose=True, threads=params["threads"], workspace=ctx.workspace)
             r.pop("log", None)
+            if r.get("trace") or out is not bs or r["result"]["min_sj"] > r["input"]["min_sj"]:
+                block_opt.emit_progress(ctx, r)  # the vertices moved: show how min sJ rose
             rep["block_opt"] = r
             # block_opt's own contract: a rejected result keeps the input, or, when the periodic sides were coupled,
             # the coupled start (its TFI re-fill with both periodic sides matched). That start is used when it
@@ -85,9 +89,9 @@ class GateBlockOptOp:
                          and fine_gate(out, params["min_sj"])[0])
             rep["coupled_start"] = bool(use_start)
             if r.get("accepted") or use_start:
-                # block_opt keeps topology and counts: carry the strategy's roles, interfaces and helpers over
-                # the strategy's roles and periodic interface (with its transform) stay valid: block_opt moves
-                # nodes only, the corner ids and so the face keys are the same
+                # block_opt keeps topology and counts: carry the strategy's roles, interfaces and helpers over.
+                # The strategy's roles and periodic interface (with its transform) stay valid: block_opt moves
+                # nodes only, so the corner ids and the face keys are the same
                 faces = out.faces()
                 if all(k in faces for k in bs.face_info):
                     out.face_info = dict(bs.face_info)
@@ -104,6 +108,8 @@ class GateBlockOptOp:
             ok2, m2, inv2 = fine_gate(bs, params["min_sj"])
             rep["output"] = {"min_sj": m2, "inverted": inv2, "gate": ok2, "accepted": bool(r.get("accepted")),
                              "coupled_start": bool(use_start)}
+            block_opt.emit_result(ctx, bs_in, bs, r,
+                                  r["result"] if (r.get("accepted") or use_start) else r["input"])
         if rep["ran"]:
             r = rep["block_opt"]
             why = r.get("rejected") or (r.get("periodic") or {}).get("coupled_result_rejected") or ""

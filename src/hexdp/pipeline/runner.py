@@ -4,6 +4,8 @@ Workspace layout (``case.workspace``):
 
     status.json      state (running / done / failed), pid, start, end, error
     report.json      strategy, scores, timings, block-structure summary, outputs, reference comparison
+    mesh.json        result manifest for the UI: strategy, ops, metrics, trace / stage references
+    trace.jsonl      real-time event log (hydroAI trace contract v1: live tail and replay share it)
     decisions.json   the decision log of the run
     <stage logs and outputs of the plugins>
 
@@ -95,6 +97,34 @@ def check_accept(summary: dict, accept: dict) -> dict:
     return out
 
 
+def _mesh_manifest(case: Case, report: dict, ctx: Context, metrics: dict, t0: float) -> dict:
+    """The <workspace>/mesh.json manifest: what the UI needs after a run (strategy, ops, quality,
+    and where the live / replay artefacts are: trace.jsonl, stages/index.json, the last stage web
+    payload, blocks.json)."""
+    summary = report.get("blocks") or {}
+    min_sj = summary.get("min_sj_fine")
+    if min_sj is None:
+        min_sj = summary.get("min_sj_coarse")
+    m = {"blocks": int(summary.get("blocks") or metrics.get("blocks") or 0),
+         "fine_cells": int(summary.get("fine_cells") or metrics.get("fine_cells") or 0),
+         "min_sj": float(min_sj) if min_sj is not None else float(metrics.get("min_sj") or 0.0),
+         "min_sj_coarse": float(summary.get("min_sj_coarse") or metrics.get("min_sj_coarse") or 0.0),
+         "inverted": int(metrics.get("inverted") or 0)}
+    final_web = None
+    for rec in reversed(list(ctx.steps)):
+        if rec.get("web"):
+            final_web = rec["web"]
+            break
+    accepted = bool(report.get("accepted")) if report.get("accept") else report.get("state") == "done"
+    return {"schema": "hydroai.mesh/v1", "case": case.name, "status": report.get("state"),
+            "accepted": bool(accepted), "strategy": report.get("strategy", ""),
+            "ops": [k.split(":", 1)[1] for k in (report.get("timings") or {}) if k.startswith("op:")],
+            "geometry": str(case.geometry), "roles": str(case.roles or ""),
+            "metrics": m, "trace_jsonl": "trace.jsonl", "stages_index": "stages/index.json",
+            "final_stage_web": final_web, "blocks_json": "blocks.json",
+            "wall_s": round(time.time() - t0, 4)}
+
+
 def run_case(case: Case, fresh: bool = False) -> dict:
     ws = case.workspace
     if fresh and ws.exists() and any(ws.iterdir()):
@@ -110,6 +140,9 @@ def run_case(case: Case, fresh: bool = False) -> dict:
     if case.parameters:
         report["parameters"] = case.parameters
     timings: dict[str, float] = {}
+    metrics: dict = {}
+    ctx = Context(ws, cores=case.cores, timeout_s=case.timeout_s, cpu_list=case.cpu_list,
+                  save_stages=case.save_stages, run_id=case.name)
     try:
         for f in case.reuse:
             dst = ws / f.name
@@ -124,7 +157,6 @@ def run_case(case: Case, fresh: bool = False) -> dict:
                 raise ValueError(f"roles: no surface with tag or name '{key}'")
             geo.set_role(tags, PatchRole(role), RoleSource.MANUAL)
         report["geometry_summary"] = geo.summary()
-        ctx = Context(ws, cores=case.cores, timeout_s=case.timeout_s, cpu_list=case.cpu_list, save_stages=case.save_stages)
         _write(ws / "case.json", {"case": case.name, "geometry": str(case.geometry), "parameters": case.parameters})
         strategies = (_stages("strategies", case.strategies) if case.strategies
                       else [Stage(registry.load("strategies", n)) for n in registry.names("strategies")])
@@ -139,6 +171,12 @@ def run_case(case: Case, fresh: bool = False) -> dict:
             timings=timings,
         )
         summary = res.blocks.summary(geo)
+        from hexdp.quality.hexq import structure_quality
+
+        q = structure_quality(res.blocks)
+        metrics.update(blocks=int(res.blocks.n_blocks), fine_cells=int(summary.get("fine_cells") or 0),
+                       min_sj=float(q["min_sj"]), min_sj_coarse=float(summary.get("min_sj_coarse") or 0.0),
+                       inverted=int(q["inverted"]))
         report.update(state="done", strategy=res.strategy,
                       scores={n: {"value": s.value, "reasons": s.reasons, "missing": s.missing} for n, s in res.scores.items()},
                       features=[{"kind": f.kind, "confidence": f.confidence, "reasons": f.reasons} for f in res.features],
@@ -154,6 +192,18 @@ def run_case(case: Case, fresh: bool = False) -> dict:
         report.update(state="failed", error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc(),
                       timings=timings)
     report["time_s"] = round(time.time() - t0, 2)
+    try:
+        manifest = _mesh_manifest(case, report, ctx, metrics, t0)
+        _write(ws / "mesh.json", manifest)
+        ctx.emit_trace("hexdp.completed" if report.get("state") == "done" else "hexdp.failed",
+                       title=("meshing completed" if report.get("state") == "done"
+                              else f"meshing failed: {report.get('error', '')}"),
+                       metrics=manifest["metrics"],
+                       detail={"case": case.name, "strategy": manifest["strategy"],
+                               "ops": manifest["ops"], "error": report.get("error")},
+                       knowledge="scaled_jacobian_gate")
+    except Exception:  # the manifest and the trace must never break the run
+        pass
     _write(ws / "report.json", report)
     _write(ws / "status.json", {"state": report["state"], "pid": os.getpid(), "start": t0, "end": time.time(),
                                 "case": str(case.path), "error": report.get("error")})

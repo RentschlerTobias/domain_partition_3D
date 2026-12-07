@@ -2,6 +2,8 @@ import numpy as np
 import torch
 import pytest
 
+pytest.importorskip("numba", reason="post-optimization module needs numba")
+
 from hexdp.opt import tmop_nodes as tm
 from hexdp.opt.post import Mesh, optimize, quality, hausdorff
 

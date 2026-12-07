@@ -3,6 +3,8 @@ dtOO): hub cylinder + 4 staggered elliptic blades with a fillet that widens the 
 import numpy as np
 import pytest
 
+pytest.importorskip("matplotlib", reason="rotor block sweep needs matplotlib")
+
 from hexdp.blocks import compose
 from hexdp.blocks.band import band_layout
 from hexdp.blocks.revolve import revolve_fill

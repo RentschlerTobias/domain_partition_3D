@@ -37,9 +37,8 @@ BACKENDS = {
 }
 
 
-# Interpreter of the legacy dtOO environment (pythonocc-core + dtOO) and the sandbox's own environment.
+# Interpreter of the legacy dtOO environment (pythonocc-core + dtOO).
 _OCC_LEGACY_PYTHON = "/opt/venv-dtoo/bin/python"
-_OCC_SANDBOX_PYTHON = "/sandbox/envs/hydroai/.pixi/envs/default/bin/python"
 
 
 def _is_executable(path) -> bool:
@@ -64,8 +63,8 @@ def _occ_python() -> str:
     """The Python interpreter that can ``import OCC.Core.TopoDS`` (needed by the CAD ``occ=True`` stages).
 
     ``$HEXDP_OCC_PYTHON`` wins (and is named if it is not there); then this interpreter, if pythonocc-core is
-    already installed in it; then the sandbox interpreter; then the legacy dtOO environment. Raises RuntimeError
-    rather than handing subprocess a path that does not exist.
+    already installed in it; then the legacy dtOO environment. Raises RuntimeError rather than handing
+    subprocess a path that does not exist.
     """
     given = os.environ.get("HEXDP_OCC_PYTHON")
     if given:
@@ -74,13 +73,12 @@ def _occ_python() -> str:
         raise RuntimeError(f"$HEXDP_OCC_PYTHON={given}: not an executable python interpreter")
     if _current_python_imports_occ():
         return sys.executable
-    for candidate in (_OCC_SANDBOX_PYTHON, _OCC_LEGACY_PYTHON):
-        if _is_executable(candidate):
-            return candidate
+    if _is_executable(_OCC_LEGACY_PYTHON):
+        return _OCC_LEGACY_PYTHON
     raise RuntimeError(
         "no Python interpreter with pythonocc-core (OCC.Core) found: this interpreter "
-        f"({sys.executable}) cannot import OCC.Core.TopoDS, and neither {_OCC_SANDBOX_PYTHON} nor "
-        f"{_OCC_LEGACY_PYTHON} exists; set $HEXDP_OCC_PYTHON to a Python that imports OCC.Core.TopoDS")
+        f"({sys.executable}) cannot import OCC.Core.TopoDS and {_OCC_LEGACY_PYTHON} does not exist; "
+        f"set $HEXDP_OCC_PYTHON to a Python that imports OCC.Core.TopoDS")
 
 
 def _dtoo_python() -> str:

@@ -3,6 +3,7 @@ patches with a rotational transform (the faces conform under the rotation by con
 
 from __future__ import annotations
 
+import re
 import warnings
 from pathlib import Path
 
@@ -10,6 +11,14 @@ import numpy as np
 
 from hexdp.core.blockstructure import grid_cells
 from hexdp.quality import check_mesh_openfoam as cmo
+
+_ZONE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+
+
+def validate_zone(zone: str) -> None:
+    if zone and not _ZONE_RE.match(zone):
+        raise ValueError(f"zone {zone!r} must be a plain name [A-Za-z][A-Za-z0-9_]*")
+
 
 PATCH_TYPE = {"hub": "wall", "shroud": "wall", "blade": "wall", "inlet": "patch", "outlet": "patch",
               "periodic_a": "cyclic", "periodic_b": "cyclic"}
@@ -26,6 +35,7 @@ def write_cell_zone(case, name: str, n_cells: int) -> Path:
 
 
 def write_foam(bs, case, zone: str = "") -> Path:
+    validate_zone(zone)
     case = Path(case)
     hexes = np.vstack([grid_cells(G) for G in bs.grids])
     used, inv = np.unique(hexes, return_inverse=True)
@@ -103,20 +113,30 @@ def write_foam(bs, case, zone: str = "") -> Path:
 
 
 def check(bs, case, zone: str = "", mode: str = "always") -> dict:
-    """Write the case; run checkMesh per ``mode`` (always | auto | never). Not run: checked false, mesh_ok None."""
+    """Write the case; run checkMesh per ``mode`` (always | auto | never). Not run: checked false, mesh_ok None.
+    In auto a failing checkMesh does not raise: checked true, mesh_ok false, the error text in ``error``."""
+    validate_zone(zone)
     write_foam(bs, case, zone)
     run = mode == "always" or (mode == "auto" and cmo.foam_available())
     if not run:
         why = "check=never" if mode == "never" else f"OpenFOAM not found ({cmo.FOAM_BASHRC}), checkMesh skipped"
         if mode == "auto":
-            warnings.warn(why)
+            warnings.warn(f"{why} [{case}]", stacklevel=2)
         return {"checked": False, "mesh_ok": None, "note": why}
     if not cmo.foam_available():
         raise cmo.MeshCheckError(f"check=always but OpenFOAM is not installed ({cmo.FOAM_BASHRC} missing)")
-    text = cmo.run_checkmesh(Path(case))
+    try:
+        text = cmo.run_checkmesh(Path(case))
+    except cmo.MeshCheckError as e:
+        if mode == "always":
+            raise
+        warnings.warn(f"checkMesh failed [{case}]: {str(e)[:200]}", stacklevel=2)
+        return {"checked": True, "mesh_ok": False, "error": str(e)}
     (Path(case) / "checkMesh.log").write_text(text)
     rep = cmo.parse_report(text)
     rep["gate"] = cmo.evaluate(rep)
     rep["mesh_ok"] = "Mesh OK." in text
     rep["checked"] = True
+    if mode == "auto" and not rep["mesh_ok"]:
+        warnings.warn(f"checkMesh reports failed checks [{case}]", stacklevel=2)
     return rep

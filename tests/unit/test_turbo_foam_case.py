@@ -63,3 +63,24 @@ def test_always_raises_when_missing(bs, tmp_path, monkeypatch):
     monkeypatch.setattr(cmo, "FOAM_BASHRC", str(tmp_path / "no_bashrc"))
     with pytest.raises(cmo.MeshCheckError):
         _write(bs, tmp_path, check="always")
+
+
+def test_auto_checkmesh_failure_recorded(bs, tmp_path, monkeypatch):
+    monkeypatch.setattr(cmo, "foam_available", lambda: True)
+
+    def boom(case, timeout=0):
+        raise cmo.MeshCheckError("checkMesh failed: FOAM FATAL")
+
+    monkeypatch.setattr(cmo, "run_checkmesh", boom)
+    with pytest.warns(UserWarning, match="checkMesh failed"):
+        _write(bs, tmp_path, check="auto")
+    rep = json.loads((tmp_path / "out" / "turbo_foam.json").read_text())
+    assert rep["checked"] is True and rep["mesh_ok"] is False and "FOAM FATAL" in rep["error"]
+    with pytest.raises(cmo.MeshCheckError):
+        _write(bs, tmp_path, check="always")
+
+
+@pytest.mark.parametrize("zone", ["1a", "a b", "a/b", "a-b", "a\n"])
+def test_bad_zone_rejected(bs, tmp_path, zone):
+    with pytest.raises(ValueError, match="zone"):
+        _write(bs, tmp_path, zone=zone, check="never")

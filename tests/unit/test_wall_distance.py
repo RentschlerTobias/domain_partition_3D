@@ -51,3 +51,17 @@ def test_manifest_key(tmp_path):
     m = _mesh_manifest(case, {"state": "done"}, ctx, {}, 0.0, bs=bs)
     assert np.isclose(m["wall_first_cell"]["hub"]["min"], 0.01)
     assert "wall_first_cell" not in _mesh_manifest(case, {"state": "done"}, ctx, {}, 0.0)
+
+
+def test_sheared_block_gives_normal_height():
+    xs = np.linspace(0, 1, 4)
+    ys = zs = np.linspace(0, 1, 4)
+    X = np.stack(np.meshgrid(xs, ys, zs, indexing="ij"), -1)
+    X[..., 1] += 0.5 * X[..., 0]          # shear: grid lines along x tilt in y; wall x=0 stays the plane x=0
+    ids = np.arange(X[..., 0].size).reshape(X.shape[:3])
+    bs = from_grids(X.reshape(-1, 3), [ids])
+    f0 = next(k for k, u in bs.faces().items() if u == [(0, 0, 0)])
+    bs.face_info[f0] = FaceInfo(PatchRole.WALL, 1)
+    bs.meta["surface_names"] = {1: "hub"}
+    d = wall_first_cell(bs)["hub"]
+    assert np.isclose(d["min"], 1 / 3) and np.isclose(d["max"], 1 / 3)     # edge length would be sqrt(1+0.25)/3

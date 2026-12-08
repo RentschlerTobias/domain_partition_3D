@@ -325,10 +325,15 @@ class TurboSectorStrategy:
 
 class TurboFoamExporter:
     """OpenFOAM polyMesh of a turbo_passage / turbo_sector result (one patch per role, the periodic pair as cyclic
-    patches) and checkMesh; writes <path>.json with the checkMesh numbers. ``keep``: keep the polyMesh."""
+    patches) and optionally checkMesh; writes <path>.json with the checkMesh numbers. ``keep``: keep the polyMesh
+    (<path>/constant/polyMesh, path = <workspace>/out/turbo_foam). ``zone``: one cellZone of that name with all cells.
+    ``check``: auto (only when OpenFOAM is installed) | always | never."""
 
     name = "turbo_foam"
-    params = {"keep": ParamSpec(False, "keep the OpenFOAM case (else only checkMesh.log and the json stay)")}
+    params = {"keep": ParamSpec(False, "keep the OpenFOAM case (else only checkMesh.log and the json stay)"),
+              "zone": ParamSpec("", "name of a cellZone holding all cells (constant/polyMesh/cellZones); empty: none"),
+              "check": ParamSpec("auto", "run checkMesh: auto (if OpenFOAM is installed), always (error if missing), never",
+                                 choices=("auto", "always", "never"))}
     formats = ("openfoam",)
 
     def write(self, bs, path, params, ctx):
@@ -338,11 +343,15 @@ class TurboFoamExporter:
         from hexdp.strategies.turbo import foam
 
         case = Path(path)
-        rep = foam.check(bs, case)
+        rep = foam.check(bs, case, zone=params["zone"], mode=params["check"])
         js = case.with_suffix(".json")
         js.write_text(json.dumps(rep, indent=1, default=str))
+        log = case / "checkMesh.log"
         if not params["keep"]:
-            shutil.copy(case / "checkMesh.log", case.with_name(case.name + "_checkMesh.log"))
+            outs = [js]
+            if log.exists():
+                shutil.copy(log, case.with_name(case.name + "_checkMesh.log"))
+                outs.append(case.with_name(case.name + "_checkMesh.log"))
             shutil.rmtree(case, ignore_errors=True)
-            return [js, case.with_name(case.name + "_checkMesh.log")]
-        return [js, case]
+            return outs
+        return [js, case / "constant" / "polyMesh"]

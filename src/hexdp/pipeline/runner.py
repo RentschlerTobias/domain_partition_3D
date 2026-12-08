@@ -97,7 +97,7 @@ def check_accept(summary: dict, accept: dict) -> dict:
     return out
 
 
-def _mesh_manifest(case: Case, report: dict, ctx: Context, metrics: dict, t0: float) -> dict:
+def _mesh_manifest(case: Case, report: dict, ctx: Context, metrics: dict, t0: float, bs=None) -> dict:
     """The <workspace>/mesh.json manifest: what the UI needs after a run (strategy, ops, quality,
     and where the live / replay artefacts are: trace.jsonl, stages/index.json, the last stage web
     payload, blocks.json)."""
@@ -128,13 +128,24 @@ def _mesh_manifest(case: Case, report: dict, ctx: Context, metrics: dict, t0: fl
                 continue
         if rel:
             outputs[str(name)] = rel
-    return {"schema": "hydroai.mesh/v1", "case": case.name, "status": report.get("state"),
+    wall_first_cell = None
+    try:
+        from hexdp.io.wall_distance import wall_first_cell as _wfc
+
+        if bs is not None and bs.grids and bs.fine_points is not None:
+            wall_first_cell = _wfc(bs) or None
+    except Exception:
+        wall_first_cell = None
+    man = {"schema": "hydroai.mesh/v1", "case": case.name, "status": report.get("state"),
             "accepted": bool(accepted), "strategy": report.get("strategy", ""),
             "ops": [k.split(":", 1)[1] for k in (report.get("timings") or {}) if k.startswith("op:")],
             "geometry": str(case.geometry), "roles": str(case.roles or ""),
             "metrics": m, "trace_jsonl": "trace.jsonl", "stages_index": "stages/index.json",
             "final_stage_web": final_web, "blocks_json": "blocks.json", "outputs": outputs,
             "wall_s": round(time.time() - t0, 4)}
+    if wall_first_cell:
+        man["wall_first_cell"] = wall_first_cell
+    return man
 
 
 def run_case(case: Case, fresh: bool = False) -> dict:
@@ -155,6 +166,7 @@ def run_case(case: Case, fresh: bool = False) -> dict:
     metrics: dict = {}
     ctx = Context(ws, cores=case.cores, timeout_s=case.timeout_s, cpu_list=case.cpu_list,
                   save_stages=case.save_stages, run_id=case.name)
+    res = None
     try:
         for f in case.reuse:
             dst = ws / f.name
@@ -205,7 +217,7 @@ def run_case(case: Case, fresh: bool = False) -> dict:
                       timings=timings)
     report["time_s"] = round(time.time() - t0, 2)
     try:
-        manifest = _mesh_manifest(case, report, ctx, metrics, t0)
+        manifest = _mesh_manifest(case, report, ctx, metrics, t0, bs=getattr(res, "blocks", None))
         _write(ws / "mesh.json", manifest)
         ctx.emit_trace("hexdp.completed" if report.get("state") == "done" else "hexdp.failed",
                        title=("meshing completed" if report.get("state") == "done"

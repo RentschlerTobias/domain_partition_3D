@@ -3,6 +3,7 @@ patches with a rotational transform (the faces conform under the rotation by con
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +15,17 @@ PATCH_TYPE = {"hub": "wall", "shroud": "wall", "blade": "wall", "inlet": "patch"
               "periodic_a": "cyclic", "periodic_b": "cyclic"}
 
 
-def write_foam(bs, case) -> Path:
+def write_cell_zone(case, name: str, n_cells: int) -> Path:
+    """constant/polyMesh/cellZones with one zone ``name`` holding all ``n_cells`` cells (ascii)."""
+    labels = "\n".join(str(i) for i in range(n_cells))
+    text = (cmo._POLY_HEADER.format(cls="regIOobject", obj="cellZones")
+            + f"1\n(\n{name}\n{{\n    type            cellZone;\n    cellLabels      List<label> {n_cells}\n(\n{labels}\n)\n;\n}}\n)\n")
+    f = Path(case) / "constant" / "polyMesh" / "cellZones"
+    f.write_text(text)
+    return f
+
+
+def write_foam(bs, case, zone: str = "") -> Path:
     case = Path(case)
     hexes = np.vstack([grid_cells(G) for G in bs.grids])
     used, inv = np.unique(hexes, return_inverse=True)
@@ -86,14 +97,26 @@ def write_foam(bs, case) -> Path:
         start += counts[r]
     out.append(")\n")
     (case / "constant" / "polyMesh" / "boundary").write_text("".join(out))
+    if zone:
+        write_cell_zone(case, zone, len(H))
     return case
 
 
-def check(bs, case) -> dict:
-    write_foam(bs, case)
+def check(bs, case, zone: str = "", mode: str = "always") -> dict:
+    """Write the case; run checkMesh per ``mode`` (always | auto | never). Not run: checked false, mesh_ok None."""
+    write_foam(bs, case, zone)
+    run = mode == "always" or (mode == "auto" and cmo.foam_available())
+    if not run:
+        why = "check=never" if mode == "never" else f"OpenFOAM not found ({cmo.FOAM_BASHRC}), checkMesh skipped"
+        if mode == "auto":
+            warnings.warn(why)
+        return {"checked": False, "mesh_ok": None, "note": why}
+    if not cmo.foam_available():
+        raise cmo.MeshCheckError(f"check=always but OpenFOAM is not installed ({cmo.FOAM_BASHRC} missing)")
     text = cmo.run_checkmesh(Path(case))
     (Path(case) / "checkMesh.log").write_text(text)
     rep = cmo.parse_report(text)
     rep["gate"] = cmo.evaluate(rep)
     rep["mesh_ok"] = "Mesh OK." in text
+    rep["checked"] = True
     return rep

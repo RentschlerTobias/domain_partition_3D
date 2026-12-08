@@ -116,12 +116,24 @@ def _mesh_manifest(case: Case, report: dict, ctx: Context, metrics: dict, t0: fl
             final_web = rec["web"]
             break
     accepted = bool(report.get("accepted")) if report.get("accept") else report.get("state") == "done"
+    # exporter outputs, relative to the workspace (outside it: dropped), e.g. {"vtk": ["out/vtk.vtk"]}
+    ws = Path(ctx.workspace).resolve()
+    outputs: dict = {}
+    for name, paths in (report.get("outputs") or {}).items():
+        rel = []
+        for p in paths or []:
+            try:
+                rel.append(Path(p).resolve().relative_to(ws).as_posix())
+            except ValueError:
+                continue
+        if rel:
+            outputs[str(name)] = rel
     return {"schema": "hydroai.mesh/v1", "case": case.name, "status": report.get("state"),
             "accepted": bool(accepted), "strategy": report.get("strategy", ""),
             "ops": [k.split(":", 1)[1] for k in (report.get("timings") or {}) if k.startswith("op:")],
             "geometry": str(case.geometry), "roles": str(case.roles or ""),
             "metrics": m, "trace_jsonl": "trace.jsonl", "stages_index": "stages/index.json",
-            "final_stage_web": final_web, "blocks_json": "blocks.json",
+            "final_stage_web": final_web, "blocks_json": "blocks.json", "outputs": outputs,
             "wall_s": round(time.time() - t0, 4)}
 
 

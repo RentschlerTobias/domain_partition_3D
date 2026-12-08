@@ -1,5 +1,5 @@
-"""Exporter plugins ``vtk`` (fine hex mesh with block ids), ``foam`` (OpenFOAM polyMesh) and ``msh`` (gmsh,
-physical groups, e.g. for FEniCSx)."""
+"""Exporter plugins ``vtk`` (fine hex mesh with block ids), ``surface`` (fine boundary surface by role for the
+hydroAI viewer), ``foam`` (OpenFOAM polyMesh) and ``msh`` (gmsh, physical groups, e.g. for FEniCSx)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,19 @@ class VtkExporter:
         else:
             write_blocks_vtk(bs, p)
         return [p]
+
+
+class SurfaceExporter:
+    """Fine boundary quads grouped by role, indexed, for the browser (``<path>.web.json``, hydroai.surface_web/v1)."""
+
+    name = "surface"
+    params = {"max_quads": ParamSpec(300_000, "above this many boundary quads every n-th grid line is drawn", lower=1000)}
+    formats = ("web",)
+
+    def write(self, bs, path, params, ctx):
+        from hexdp.io.surface_web import write_surface_web
+
+        return [write_surface_web(bs, Path(path).with_suffix(".web.json"), max_quads=int(params["max_quads"]))]
 
 
 class FoamExporter:

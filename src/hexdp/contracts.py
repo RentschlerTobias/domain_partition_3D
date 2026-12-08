@@ -182,7 +182,8 @@ class Context:
 
     def step(self, method: str, label: str, blocks: BlockStructure | None = None, files=(), note: str = "",
              quads: tuple | None = None, *, title: str = "", metrics: dict | None = None,
-             sheet_highlight: dict | None = None, knowledge: str | None = None) -> None:
+             sheet_highlight: dict | None = None, knowledge: str | None = None,
+             surface: dict | None = None) -> None:
         """Record one step of the workflow (only with save_stages = "blocks"), for the stage view and the trace.
 
         Writes below ``stages/`` with a running number NN: ``NN_<method>_<label>.json`` (the block structure) and
@@ -196,6 +197,7 @@ class Context:
         plain steps stay unchanged. Every step also emits one real-time ``trace.jsonl`` event
         ``<method>.<label>`` (see `emit_trace`): ``title`` / ``metrics`` / ``knowledge`` enrich it;
         ``sheet_highlight`` marks dual-sheet faces and the dual loop of e.g. a block_collapse candidate.
+        ``surface`` (optional) places a 2D layout in 3D, see `hexdp.io.stage_web`.
         A failure here never stops the run (it becomes a decision note)."""
         if self.save_stages in ("off", "", None):
             return
@@ -236,7 +238,7 @@ class Context:
                 from hexdp.io.stage_web import write_stage_web
 
                 payload = write_stage_web(d / f"{stem}.web.json", n, method, label, blocks=blocks, quads=quads,
-                                          files=files, sheet_highlight=sheet_highlight)
+                                          files=files, sheet_highlight=sheet_highlight, surface=surface)
                 if payload is not None:
                     web = f"stages/{stem}.web.json"
                     rec["web"] = web

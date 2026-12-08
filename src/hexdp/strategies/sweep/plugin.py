@@ -120,7 +120,7 @@ class SweepStrategy:
         if not out.exists():
             run_module(ctx, "hexdp.strategies.sweep.sweep3d", [params["h2d"], params["a_core"], "--dir", ctx.workspace],
                        "sweep3d.log")
-        sweep_steps(ctx, "sweep", ctx.workspace)
+        sweep_steps(ctx, "sweep", ctx.workspace, phi0)
         if phi0:
             import json
             fr = ctx.workspace / "sections" / "frame.json"
@@ -174,7 +174,28 @@ class CGridStrategy:
         return bs
 
 
-def sweep_steps(ctx, method, d):
+def _layout_phi(path) -> float | None:
+    import re
+    m = re.search(r"_phi(\d+)\.vtk$", str(path))
+    return float(m.group(1)) if m else None
+
+
+def _layout_quads(path):
+    """(points (n, 2) = (r, z), quads (m, 4), block ids) of a layout2d VTK, None if unreadable."""
+    import meshio
+    import numpy as np
+    try:
+        m = meshio.read(path)
+        idx = [i for i, c in enumerate(m.cells) if c.type == "quad"]
+        Q = np.vstack([m.cells[i].data for i in idx])
+        blk = m.cell_data.get("block")
+        ids = np.concatenate([np.asarray(blk[i]).ravel() for i in idx]) if blk else None
+        return np.asarray(m.points, float)[:, :2], Q, ids
+    except Exception:                       # unreadable / foreign file: the plain files step still covers it
+        return None
+
+
+def sweep_steps(ctx, method, d, phi0=0.0):
     """The steps of a sweep for a step-by-step view: the 2D block layouts of the meridional sections, then the
     swept blocks with straight edges (before the TFI that bends them onto the CAD)."""
     from pathlib import Path
@@ -183,6 +204,13 @@ def sweep_steps(ctx, method, d):
     lay = sorted(d.glob("layout2d*_phi*.vtk"))
     if lay:
         ctx.step(method, "layout2d", files=lay, note="2D block layout of the meridional sections (one file per angle)")
+        for f in lay:       # one step (web.json + trace event) per section, placed in 3D at phi (CAD frame)
+            phi, q = _layout_phi(f), _layout_quads(f)
+            if phi is None or q is None:
+                continue
+            ctx.step(method, f"layout2d_phi{int(phi):02d}", quads=q, surface={"kind": "meridional", "phi_deg": phi + phi0},
+                     title=f"{method}: meridional section at phi {phi + phi0:g} deg",
+                     note=f"2D block layout of the meridional (r, z) section at phi {phi + phi0:g} deg (CAD frame)")
     if (d / "sweep_noTFI_blocks.vtk").exists():
         ctx.step(method, "swept", files=[d / "sweep_noTFI_blocks.vtk", d / "sweep_block_edges.vtk"],
                  note="blocks swept about the axis, before the TFI onto the CAD")

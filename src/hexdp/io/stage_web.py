@@ -13,6 +13,19 @@ here is transformed
 and the file states this once as `axis` / `cad_to_web`. 2D layer-layout points (`quads_2d`) keep their
 `(u, v)` coordinates; 3D layout points go through `to_web_xyz` like everything else.
 
+Surface (optional top-level `surface`, so the 3D view can draw a 2D section at its true place):
+  * `{"kind": "revolution", "span": s | null, "label": "hub" | "mid" | "shroud"}` - a turbo layer; its
+    `quads_2d.points` are already 3D web points on the stream surface of span `s` (hub 0, shroud 1).
+  * `{"kind": "meridional", "phi_deg": phi}` - a meridional (r, z) section of sweep / cgrid / phi_sweep.
+    The caller passes the 2D points `(r, z)` and `phi` in the CAD frame; they are rotated about the
+    machine axis, `(x, y, z) = (r cos phi, r sin phi, z)` (phi counter-clockwise about CAD +Z, the same
+    convention as `sweep3d.xyz` and `rotate_vtk_about_z`; the sector frame is shifted by `phi0`), then
+    `to_web_xyz`. `quads_2d.points` are therefore (N, 3) web points. Without `surface`, 2D points stay (u, v).
+
+One section per step: sweep / cgrid / phi_sweep emit one step `layout2d_phi<deg>` (one `web.json`, one
+trace event) per layout2d VTK instead of one step with several sections: a payload has exactly one
+`surface`, the timeline keeps one entry per section and the cost is one small file per angle.
+
 Payload parts: `summary` (block / vertex counts, min & mean scaled Jacobian, inverted cells),
 `blocks` (per block: worst-corner `sj`, `inverted`, `center`, the 8 coarse `corners`, `edges_idx`),
 `edges` (curved edge polylines, subsampled to <= 17 points, `boundary` flag), `patches` (boundary
@@ -215,15 +228,24 @@ def _quad_sj(P: np.ndarray, Q: np.ndarray) -> np.ndarray:
     return out
 
 
-def _from_quads(quads: tuple) -> dict:
+def _meridional_xyz(P: np.ndarray, phi_deg: float) -> np.ndarray:
+    """(r, z) points -> CAD (x, y, z) = (r cos phi, r sin phi, z)."""
+    p = np.radians(float(phi_deg))
+    return np.column_stack([P[:, 0] * np.cos(p), P[:, 0] * np.sin(p), P[:, 1]])
+
+
+def _from_quads(quads: tuple, surface: dict | None = None) -> dict:
     P = np.asarray(quads[0], float)
     Q = np.asarray(quads[1], int).reshape(-1, 4)
     bids = quads[2] if len(quads) > 2 and quads[2] is not None else None
     if P.ndim != 2 or P.shape[1] not in (2, 3) or not len(Q):
         raise ValueError("quads must be (points (n, 2|3), quads (m, 4)[, block_ids])")
-    points = ([[round(float(u), 6), round(float(v), 6)] for u, v in P] if P.shape[1] == 2
-              else _web_pts(P))
     sj = _quad_sj(P, Q)
+    if surface and surface.get("kind") == "meridional" and P.shape[1] == 2:
+        points = _web_pts(_meridional_xyz(P, surface.get("phi_deg", 0.0)))
+    else:
+        points = ([[round(float(u), 6), round(float(v), 6)] for u, v in P] if P.shape[1] == 2
+                  else _web_pts(P))
     return {"blocks": [], "edges": [], "patches": [],
             "summary": {"n_blocks": int(len(set(map(int, bids)))) if bids is not None else 0,
                         "n_vertices": int(len(P)),
@@ -236,7 +258,7 @@ def _from_quads(quads: tuple) -> dict:
 
 # ----------------------------------------------------------------- the payload
 def build_stage_web(step: int, method: str, label: str, blocks: BlockStructure | None = None, quads: tuple | None = None,
-                    files=(), sheet_highlight: dict | None = None) -> dict | None:
+                    files=(), sheet_highlight: dict | None = None, surface: dict | None = None) -> dict | None:
     """Build the `hydroai.stage_web/v1` payload of one pipeline step (None when there is nothing to show).
 
     Sources, in order: a `BlockStructure` (coarse blocks / edges / patches + per-block sj), a quads
@@ -246,7 +268,7 @@ def build_stage_web(step: int, method: str, label: str, blocks: BlockStructure |
     if blocks is not None:
         parts = _from_structure(blocks)
     elif quads is not None:
-        parts = _from_quads(quads)
+        parts = _from_quads(quads, surface)
     else:
         found = _coarse_hex_from_files(files)
         if found is None:
@@ -256,14 +278,17 @@ def build_stage_web(step: int, method: str, label: str, blocks: BlockStructure |
            "axis": AXIS, "cad_to_web": CAD_TO_WEB, "summary": parts["summary"],
            "blocks": parts["blocks"], "edges": parts["edges"], "patches": parts["patches"],
            "quads_2d": parts.get("quads_2d"), "sheet_highlight": _sheet_web(sheet_highlight)}
+    if surface:
+        out["surface"] = dict(surface)
     return out
 
 
 def write_stage_web(path, step: int, method: str, label: str, blocks: BlockStructure | None = None,
-                    quads: tuple | None = None, files=(), sheet_highlight: dict | None = None) -> dict | None:
+                    quads: tuple | None = None, files=(), sheet_highlight: dict | None = None,
+                    surface: dict | None = None) -> dict | None:
     """Write `stages/NN_<method>_<label>.web.json`; returns the payload (None: nothing exported)."""
     payload = build_stage_web(step, method, label, blocks=blocks, quads=quads, files=files,
-                              sheet_highlight=sheet_highlight)
+                              sheet_highlight=sheet_highlight, surface=surface)
     if payload is None:
         return None
     with open(path, "w") as fh:

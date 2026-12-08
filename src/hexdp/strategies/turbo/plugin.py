@@ -229,7 +229,7 @@ class TurboPassageStrategy:
         info["layout_tries"] = tries
         topology = params["topology"]
         _emit_roles_analysed(ctx, bs, info, topology)
-        for name, (X, blocks) in info.pop("_layers", {}).items():      # the chosen layout only
+        for name, (X, blocks, span) in info.pop("_layers", {}).items():      # the chosen layout only
             Q, ids = [], []
             for b, (_, I) in enumerate(blocks):
                 q = np.stack([I[:-1, :-1], I[1:, :-1], I[1:, 1:], I[:-1, 1:]], -1).reshape(-1, 4)
@@ -239,6 +239,7 @@ class TurboPassageStrategy:
                      title=f"Turbo {topology.upper()} 2D block layout ({info['layout']}, {name})",
                      metrics={"blocks": len(blocks), "topology": topology},
                      knowledge="turbo_topology_selection",
+                     surface={"kind": "revolution", "span": float(span), "label": name},
                      note=f"2D block layout of the {name} layer (layout {info['layout']}), the same for every layer; "
                           "the 3D blocks stack these layers from hub to shroud")
         _emit_span_stacking(ctx, info, params, topology)

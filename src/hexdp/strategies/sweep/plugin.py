@@ -120,11 +120,12 @@ class SweepStrategy:
         if not out.exists():
             run_module(ctx, "hexdp.strategies.sweep.sweep3d", [params["h2d"], params["a_core"], "--dir", ctx.workspace],
                        "sweep3d.log")
-        sweep_steps(ctx, "sweep", ctx.workspace, phi0)
         if phi0:
             import json
             fr = ctx.workspace / "sections" / "frame.json"
             phi0 = json.loads(fr.read_text())["phi0_deg"] if fr.exists() else phi0   # snapped to the CAD
+        sweep_steps(ctx, "sweep", ctx.workspace, phi0)    # after the snap: the blocks are rotated by the snapped phi0
+        if phi0:
             out = rotate_vtk_about_z(out, ctx.workspace / "sweep_tfi_blocks_cad_frame.vtk", phi0)
         bs = read_blocks_vtk(out)
         bs.meta["cad"] = geo.path
@@ -175,8 +176,10 @@ class CGridStrategy:
 
 
 def _layout_phi(path) -> float | None:
+    """Angle in the file name `..._phi<deg>.vtk`; integer or decimal (`_phi12.5`), None if absent.
+    Writers may truncate fractional angles to integers in the name, so the name is only as exact as they made it."""
     import re
-    m = re.search(r"_phi(\d+)\.vtk$", str(path))
+    m = re.search(r"_phi(\d+(?:\.\d+)?)\.vtk$", str(path))
     return float(m.group(1)) if m else None
 
 
@@ -208,7 +211,7 @@ def sweep_steps(ctx, method, d, phi0=0.0):
             phi, q = _layout_phi(f), _layout_quads(f)
             if phi is None or q is None:
                 continue
-            ctx.step(method, f"layout2d_phi{int(phi):02d}", quads=q, surface={"kind": "meridional", "phi_deg": phi + phi0},
+            ctx.step(method, (f"layout2d_phi{int(phi):02d}" if phi == int(phi) else f"layout2d_phi{phi:g}".replace(".", "p")), quads=q, surface={"kind": "meridional", "phi_deg": phi + phi0},
                      title=f"{method}: meridional section at phi {phi + phi0:g} deg",
                      note=f"2D block layout of the meridional (r, z) section at phi {phi + phi0:g} deg (CAD frame)")
     if (d / "sweep_noTFI_blocks.vtk").exists():

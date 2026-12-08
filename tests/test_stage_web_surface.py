@@ -61,6 +61,30 @@ def test_sweep_steps_one_web_per_section(tmp_path):
     assert np.allclose(np.hypot(pts[:, 0], pts[:, 2]), [2, 3, 3, 2], atol=1e-5)
 
 
+def test_sweep_steps_use_snapped_phi0_and_decimal_names(tmp_path):
+    _vtk(tmp_path / "layout2d_phi12.5.vtk", "")
+    ctx = Context(tmp_path, save_stages="blocks")
+    sweep_steps(ctx, "sweep", tmp_path, phi0=-9.7)      # e.g. frame.json phi0_deg, 0.3 deg off sector_start -10
+    w = json.loads(next((tmp_path / "stages").glob("*layout2d_phi12p5.web.json")).read_text())
+    assert w["surface"]["phi_deg"] == pytest.approx(2.8)
+
+
+def test_sweep_run_snaps_phi0_before_steps(tmp_path, monkeypatch):
+    import hexdp.strategies.sweep.plugin as pl
+    (tmp_path / "sections").mkdir()
+    (tmp_path / "sections" / "frame.json").write_text(json.dumps({"phi0_deg": -9.7}))
+    (tmp_path / "sweep_tfi_blocks.vtk").write_text("x")
+    seen = []
+    monkeypatch.setattr(pl, "sector_start", lambda f, m: -10.0)
+    monkeypatch.setattr(pl, "prepare_sections_and_layout", lambda *a, **k: None)
+    monkeypatch.setattr(pl, "sweep_steps", lambda ctx, m, d, phi0=0.0: seen.append(phi0))
+    monkeypatch.setattr(pl, "rotate_vtk_about_z", lambda a, b, phi: b)
+    monkeypatch.setattr(pl, "read_blocks_vtk", lambda p: type("B", (), {"meta": {}})())
+    pl.SweepStrategy().run(type("G", (), {"path": "x"})(), [], {"phi_max": 90.0, "h2d": 1, "a_core": 1},
+                           Context(tmp_path, save_stages="blocks"))
+    assert seen == [-9.7]
+
+
 REAL = Path("/work/repos/cases/hexdp_agent/runs/sweep_cd654393")
 
 

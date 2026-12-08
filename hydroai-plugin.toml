@@ -10,6 +10,11 @@ id = "mesh"
 label = "Meshing"
 stage = "mesh"
 
+[workflows]
+# curated meshing workflows per component (family.component / file name), offered as recommendations
+dir = "workflows"
+glob = "*.yaml"
+
 [io]
 reads = ["runs/*/geom.json", "runs/*/components/*/passage.brep", "runs/*/components/*/roles.json"]
 writes = ["runs/*/mesh.json", "runs/*/trace.jsonl", "runs/*/stages/*.web.json"]

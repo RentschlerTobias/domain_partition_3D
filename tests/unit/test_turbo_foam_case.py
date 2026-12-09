@@ -1,6 +1,8 @@
 """turbo_foam exporter: cellZones, optional checkMesh, stable polyMesh path."""
 import json
 
+import numpy as np
+
 import pytest
 
 pytest.importorskip("gmsh")
@@ -84,3 +86,34 @@ def test_auto_checkmesh_failure_recorded(bs, tmp_path, monkeypatch):
 def test_bad_zone_rejected(bs, tmp_path, zone):
     with pytest.raises(ValueError, match="zone"):
         _write(bs, tmp_path, zone=zone, check="never")
+
+
+def test_cyclic_vertices_match_like_checkmesh(bs, tmp_path):
+    """polyMesh::checkCoupledPoints offline: every periodic_b face, rotated onto periodic_a, starts on the owner's
+    vertex 0 and runs the other way round (cluster checkMesh v2606: 280 of 280 faces failed before the fix)."""
+    from hexdp.quality import foam_offline as fo
+
+    _write(bs, tmp_path, keep=True, check="never")
+    m = fo.read_polymesh(tmp_path / "out" / "turbo_foam" / "constant" / "polyMesh")
+    assert m["patches"]["periodic_a"]["nFaces"] > 0
+    r = fo.coupled_points(m)
+    assert r["n_bad"] == 0, r["n_bad"]
+    assert r["avg_mismatch"] < 1e-9
+
+
+def test_offline_checks_unit_cube(tmp_path):
+    """foam_offline on 2x1x1 unit cubes: det 1 (checkMesh scale), non-orthogonality 0."""
+    from hexdp.quality import foam_offline as fo
+
+    x = np.array([0.0, 1.0, 2.0])
+    P = np.array([[a, b, c] for c in (0.0, 1.0) for b in (0.0, 1.0) for a in x])
+    idx = lambda i, j, k: i + 3 * j + 6 * k  # noqa: E731
+    H = np.array([[idx(i, 0, 0), idx(i + 1, 0, 0), idx(i + 1, 1, 0), idx(i, 1, 0),
+                   idx(i, 0, 1), idx(i + 1, 0, 1), idx(i + 1, 1, 1), idx(i, 1, 1)] for i in (0, 1)])
+    faces, owner, neigh = cmo.build_polymesh(P, H)
+    cmo.write_case(tmp_path, P, faces, owner, neigh)
+    m = fo.read_polymesh(tmp_path / "constant" / "polyMesh")
+    # all faces count for the determinant when the boundary is coupled; here only the shared face is internal
+    m["patches"] = {"all": {"type": "cyclic", "startFace": 1, "nFaces": len(m["faces"]) - 1}}
+    assert np.allclose(fo.cell_determinant(m), 1.0)
+    assert np.allclose(fo.non_orthogonality({**m, "patches": {}})["angle"], 0.0, atol=1e-9)

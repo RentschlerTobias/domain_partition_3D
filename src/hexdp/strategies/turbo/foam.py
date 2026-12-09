@@ -34,6 +34,24 @@ def write_cell_zone(case, name: str, n_cells: int) -> Path:
     return f
 
 
+def align_cyclic_vertices(faces, ni: int, ia, ib, P, rotate) -> None:
+    """Start every periodic_b face (boundary face ``ib[k]``) at the image of vertex 0 of its periodic_a partner
+    ``ia[k]`` (in place). OpenFOAM's coupled point check (polyMesh::checkCoupledPoints) wants the transformed
+    neighbour face to start on the owner's vertex 0 and run the other way round; the reversed order holds by
+    construction (both faces point out of their cells), only the start vertex has to be chosen."""
+    B = faces[ni:]
+    for a, b in zip(ia, ib):
+        X = rotate(P[B[a]])
+        k = int(np.argmin(np.linalg.norm(P[B[b]] - X[0], axis=1)))
+        g = np.roll(B[b], -k)
+        n = len(g)
+        d = np.linalg.norm(P[g[(-np.arange(n)) % n]] - X, axis=1).max()   # g[0], g[n-1], ..., g[1] vs X
+        size = np.linalg.norm(X - X.mean(0), axis=1).max()
+        if d > 1e-6 * size + 1e-12:
+            raise RuntimeError(f"periodic face {b} is not the rotated, reversed image of face {a} ({d:.3g})")
+        B[b] = g
+
+
 def write_foam(bs, case, zone: str = "") -> Path:
     validate_zone(zone)
     case = Path(case)
@@ -77,6 +95,7 @@ def write_foam(bs, case, zone: str = "") -> Path:
         if len(set(j.tolist())) != len(j):
             raise RuntimeError("periodic faces do not pair up one to one")
         ib_sorted = [ib[k] for k in j]
+        align_cyclic_vertices(faces, ni, ia, ib_sorted, P, ps.rotate)
         order = [i for i in order if broles[i] not in ("periodic_a", "periodic_b")]
         pos = list(PATCH_TYPE).index("periodic_a")
         head = [i for i in order if list(PATCH_TYPE).index(broles[i]) < pos]

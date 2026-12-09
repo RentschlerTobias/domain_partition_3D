@@ -43,7 +43,9 @@ def _c5_options(value) -> dict:
 
 # what each topology does around the blade, for the educational trace (knowledge: turbo_topology_selection)
 _TOPOLOGY_TEXT = {
-    "c5": "C-grid, 5 blocks: an O-grid wrapped around the blade, a wake cut at the trailing edge and 4 outer blocks",
+    "c5": "C-grid, 5 blocks: the grid lines wrap the leading edge in a C and leave the trailing edge along a wake "
+          "cut to the outlet; LE cap (blade LE -> inlet), lower / upper side (blade side -> periodic side), "
+          "wake lower / upper (either side of the cut, TE -> outlet)",
     "o4w": "O4W, 4 blocks: an O-grid around the blade plus a wake block downstream of the trailing edge",
     "o4": "O4, 4 blocks: one O-grid around the blade without a wake block",
     "h6": "H6, 6 blocks: H-blocks around the blade passage without an O-grid",

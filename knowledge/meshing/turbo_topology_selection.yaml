@@ -7,11 +7,16 @@ explanation: |
   span layer, lifted from hub to shroud. The template decides how many blocks surround the blade
   and how the boundary layers are resolved.
 
-  c5 (C-grid, 5 blocks): an O-grid wraps the blade and is closed by a wake cut at the trailing
-  edge, so the grid lines leave the trailing edge perpendicular to the wake; four outer blocks
-  fill the passage up to the periodic interfaces. This is the template of choice for thin,
-  loaded blades with a clear wake, because the near-wall grid follows the suction and pressure
-  side with a constant first-cell height.
+  c5 (C-grid, 5 blocks): the wall-parallel grid lines wrap the blade's leading edge (the upstream
+  end, towards the inlet) in a C, run along both blade sides and leave the trailing edge on both
+  sides of a wake cut that continues from the trailing edge to the outlet. Every block reaches from
+  the blade (or the cut) to the passage boundary: the LE cap from the leading edge to the inlet,
+  the lower and upper side blocks from the blade sides to the periodic sides, and the two wake
+  blocks from the cut to the periodic sides and the outlet. There is no separate H-type outer
+  region: the closed end of the C sits at the leading edge and the LE cap block fills the space in
+  front of it out to the inlet; the C opens downstream, into the wake. This is the template of
+  choice for thin, loaded blades with a clear wake, because the near-wall grid follows the
+  suction and pressure side with a constant first-cell height.
 
   o4w (O4W, 4 blocks): one O-grid around the blade plus one wake block downstream of the
   trailing edge. The wake block spans the two shear layers without the C-grid's outer top

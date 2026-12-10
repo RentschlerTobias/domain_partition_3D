@@ -383,10 +383,14 @@ _RE_NEG_VOL = re.compile(
     r"Number of negative volume cells:\s*(\d+)",
     re.S,
 )
+# A strict float token.  The previous lazy ``[0-9.eE+-]+?`` followed by an
+# optional "." let the *last* group stop after its first digit ("298.6." was
+# read as 2), because nothing anchored the end of the number.
+_NUM = r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
 _RE_MIN_VOL = re.compile(
-    r"Min volume\s*=\s*(-?[0-9.eE+-]+?)\s*\.?\s*"
-    r"Max volume\s*=\s*(-?[0-9.eE+-]+?)\s*\.?\s*"
-    r"Total volume\s*=\s*(-?[0-9.eE+-]+?)\s*\.?\s*"
+    rf"Min(?:imum)? volume\s*=\s*({_NUM})\.?\s*"
+    rf"Max(?:imum)? volume\s*=\s*({_NUM})\.?\s*"
+    rf"Total volume\s*=\s*({_NUM})\.?(?![0-9])"
 )
 _RE_NORTH = re.compile(
     r"Mesh non-orthogonality Max:\s*([0-9.eE+-]+)\s*average:\s*([0-9.eE+-]+)"

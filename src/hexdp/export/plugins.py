@@ -73,3 +73,33 @@ class MshExporter:
         from hexdp.export.msh import write_msh
 
         return [write_msh(bs, path, block_groups=params["block_groups"])]
+
+
+class PatchFoamExporter:
+    """OpenFOAM polyMesh of a phi_sweep result with the named boundary patches (sidecar or fresh labelling)
+    and optionally checkMesh; writes <path>.json with the patch table and the checkMesh numbers. The mesh is
+    exported unchanged (points and cells of the phi_sweep result). ``keep``: keep the polyMesh
+    (<path>/constant/polyMesh, else only the json and the checkMesh log stay). ``check``: auto (only when
+    OpenFOAM is installed) | always | never."""
+
+    name = "patch_foam"
+    params = {"keep": ParamSpec(True, "keep the OpenFOAM case (else only the json and the checkMesh log stay)"),
+              "check": ParamSpec("auto", "run checkMesh: auto (if OpenFOAM is installed), always (error if missing), never",
+                                 choices=("auto", "always", "never"))}
+    formats = ("openfoam",)
+
+    def write(self, bs, path, params, ctx):
+        import shutil
+
+        from hexdp.export.patch_foam import write_patch_foam
+
+        case, js = write_patch_foam(bs, Path(path), check=params["check"])
+        if not params["keep"]:
+            outs = [js]
+            log = case / "checkMesh.log"
+            if log.exists():
+                shutil.copy(log, case.with_name(case.name + "_checkMesh.log"))
+                outs.append(case.with_name(case.name + "_checkMesh.log"))
+            shutil.rmtree(case, ignore_errors=True)
+            return outs
+        return [case / "constant" / "polyMesh", js]

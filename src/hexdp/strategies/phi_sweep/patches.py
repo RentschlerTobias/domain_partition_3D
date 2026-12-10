@@ -144,6 +144,84 @@ def _edge_dist(X, A, B, starts):
     return out
 
 
+def _score_level_brute(cpts, segs):
+    """reference: cpts (n,3,2) -> (index of the winning polyline, its score, nearest-any-polyline distance);
+    every point is measured against every edge"""
+    A = np.vstack([s["pts"][:-1] for s in segs]); B = np.vstack([s["pts"][1:] for s in segs])
+    starts = np.cumsum([0] + [len(s["pts"]) - 1 for s in segs])[:-1]
+    D3 = _edge_dist(cpts.reshape(-1, 2), A, B, starts).reshape(len(cpts), 3, -1)
+    D = D3.max(1)                                          # D2 score per segment
+    j = D.argmin(1)
+    return j, D[np.arange(len(cpts)), j], D3.min(2).max(1)
+
+
+def _chunks(pts, n=24):
+    """edges of a polyline in groups of n: [(A, B, lo, hi)] with the bounding box of every group"""
+    out = []
+    for i in range(0, len(pts) - 1, n):
+        w = pts[i:i + n + 1]
+        out.append((w[:-1], w[1:], w.min(0), w.max(0)))
+    return out
+
+
+def _poly_dist(X, chunks):
+    """(m,) distance of every point to the polyline, bitwise the min of the per-edge distances ``_edge_dist`` gives;
+    edge groups whose box is farther than a known distance are skipped"""
+    if len(chunks) == 1:
+        return _edge_dist(X, chunks[0][0], chunks[0][1], [0])[:, 0]
+    lo = np.array([c[2] for c in chunks]); hi = np.array([c[3] for c in chunks])
+    gap = np.maximum(np.maximum(lo[None] - X[:, None], X[:, None] - hi[None]), 0.0)
+    LB = np.sqrt((gap ** 2).sum(2)) * (1 - 1e-9) - 1e-12                 # (m, nchunks)
+    first = LB.argmin(1)
+    out = np.empty(len(X))
+    for k in np.unique(first):
+        m = first == k
+        out[m] = _edge_dist(X[m], chunks[k][0], chunks[k][1], [0])[:, 0]
+    for k in range(len(chunks)):
+        m = np.flatnonzero((LB[:, k] <= out) & (first != k))
+        if len(m):
+            out[m] = np.minimum(out[m], _edge_dist(X[m], chunks[k][0], chunks[k][1], [0])[:, 0])
+    return out
+
+
+def _score_level(cpts, segs, block=20000):
+    """same result as ``_score_level_brute`` (bitwise, ties go to the lowest polyline index) but pruned with the
+    bounding box of every polyline: the exact distances (same formula) are only taken to polylines whose box
+    lower bound can still beat / tie the running best score or running nearest distance"""
+    ns = len(segs)
+    if ns < 3 or len(cpts) < 64:
+        return _score_level_brute(cpts, segs)
+    chunks = [_chunks(s["pts"]) for s in segs]
+    lo = np.array([s["pts"].min(0) for s in segs]); hi = np.array([s["pts"].max(0) for s in segs])
+    J = np.empty(len(cpts), int); SC = np.empty(len(cpts)); NR = np.empty(len(cpts))
+    for b0 in range(0, len(cpts), block):
+        pts = cpts[b0:b0 + block]
+        nb = len(pts)
+        x = pts[:, :, None, :]                                           # (nb,3,1,2)
+        gap = np.maximum(np.maximum(lo[None, None] - x, x - hi[None, None]), 0.0)
+        LB = np.sqrt((gap ** 2).sum(3)) * (1 - 1e-9) - 1e-12              # (nb,3,ns), conservative
+        LBs = LB.max(1)
+        best = np.full(nb, np.inf); bj = np.full(nb, ns); near = np.full((nb, 3), np.inf)
+
+        def exact(c, s):
+            if len(c) == 0:
+                return
+            D3 = _poly_dist(pts[c].reshape(-1, 2), chunks[s]).reshape(len(c), 3)
+            sc = D3.max(1)
+            upd = (sc < best[c]) | ((sc == best[c]) & (s < bj[c]))
+            best[c[upd]] = sc[upd]; bj[c[upd]] = s
+            near[c] = np.minimum(near[c], D3)
+
+        for first in [LBs.argmin(1)] + [LB[:, k, :].argmin(1) for k in range(3)]:
+            for s in np.unique(first):
+                exact(np.flatnonzero(first == s), int(s))
+        for s in range(ns):
+            need = (LBs[:, s] <= best) | (LB[:, :, s] <= near).any(1)
+            exact(np.flatnonzero(need), s)
+        J[b0:b0 + nb] = bj; SC[b0:b0 + nb] = best; NR[b0:b0 + nb] = near.max(1)
+    return J, SC, NR
+
+
 def _classify(P, quads, levels, tol, diag):
     n = len(quads)
     Q = P[quads]                                           # (n,4,3)
@@ -188,15 +266,9 @@ def _classify(P, quads, levels, tol, diag):
     best_d = np.zeros(len(rest))
     for li in np.unique(cand_l):
         segs = levels[li]["segs"]
-        A = np.vstack([s["pts"][:-1] for s in segs]); B = np.vstack([s["pts"][1:] for s in segs])
-        starts = np.cumsum([0] + [len(s["pts"]) - 1 for s in segs])[:-1]
         tags = np.array([s["tag"] for s in segs])
         sel = np.flatnonzero(cand_l == li)
-        D3 = _edge_dist(cand_pts[sel].reshape(-1, 2), A, B, starts).reshape(len(sel), 3, -1)
-        D = D3.max(1)                                      # D2 score per segment
-        j = D.argmin(1)
-        sc = D[np.arange(len(sel)), j]
-        near = D3.min(2).max(1)                            # every point to the nearest segment of any face
+        j, sc, near = _score_level(cand_pts[sel], segs)
         for k, c in enumerate(sel):
             q = cand_q[c]
             if sc[k] < best[q]:

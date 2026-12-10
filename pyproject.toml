@@ -60,6 +60,7 @@ foam = "hexdp.export.plugins:FoamExporter"
 msh = "hexdp.export.plugins:MshExporter"
 dataset = "hexdp.export.dataset:DatasetExporter"
 turbo_foam = "hexdp.strategies.turbo.plugin:TurboFoamExporter"
+patch_foam = "hexdp.export.plugins:PatchFoamExporter"
 
 [project.entry-points."hexdp.blocks"]
 dtoo_rotor = "hexdp.blocks.rotor:DtooRotor"

@@ -9,14 +9,15 @@
 #   batch:                  python -m hexdp.datagen batch axmach_kinetic_like_dt.yaml --out DS --seed S --pool N ...
 # The axmach repository: geometry.repo below or the environment variable HEXDP_AXMACH (e.g. a worktree).
 # Chain: box sampler -> axmach hexdp_input (pythonOCC) -> phi_sweep -> gate -> block_opt recovery when the gate fails
-# -> checkMesh (one boundary patch) -> sample.npz / report.json / blocks.vtk / mesh.vtk.
+# -> patch_foam (OpenFOAM polyMesh with the named patches: hub / duct / rings, inlet, to_guide_vane,
+#    far field, outlet, symmetry_a|b or cyclic periodic_a|b) -> sample.npz / report.json / blocks.vtk / mesh.vtk.
 parameters: {dir: null}
 name: axmach_kinetic_like_dt
 geometry: ${dir}/walls/walls.step
 strategy:
   - name: phi_sweep
     params: {roles: "${dir}/walls/roles.json", workers: 2}
-exporters: [vtk]
+exporters: [vtk, surface, patch_foam]
 resources: {cores: 2, timeout_s: 3600}
 accept: {valid: true, min_sj: 0.05}
 family:

@@ -999,9 +999,15 @@ def run(bs, params: dict | None = None, verbose: bool = True, threads: int | Non
     out = model.to_structure(Y) if (res["accepted"] or model.per is not None) else bs
     if model.per is not None:
         from hexdp.core.blockstructure import Interface
+        # the rebuilt transform keeps the rotation centre of the periodic interface it replaces (turbo's
+        # foam writer reads axis_point for rotationCentre); a start without it stays without it
+        old = next((i for i in out.interfaces if i.kind == "periodic" and i.transform
+                    and "axis_point" in i.transform), None)
+        transform = {"rotation_axis": per_cfg["axis"], "angle_deg": per_cfg["angle_deg"], "conformal": True}
+        if old is not None:
+            transform["axis_point"] = old.transform["axis_point"]
         out.interfaces = [i for i in out.interfaces if i.kind != "periodic"] + [Interface(
-            "periodic", *periodic_sides_of(bs), {"rotation_axis": per_cfg["axis"], "angle_deg": per_cfg["angle_deg"],
-                                                 "conformal": True})]
+            "periodic", *periodic_sides_of(bs), transform)]
     return out, res
 
 

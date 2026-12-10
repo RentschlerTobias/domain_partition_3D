@@ -44,8 +44,8 @@ def _hexes(path):
 
 
 def _boundary(poly):
-    """{patch: {type, nFaces, startFace}} of an ascii constant/polyMesh/boundary."""
-    text = (Path(poly) / "constant" / "polyMesh" / "boundary").read_text()
+    """{patch: {type, nFaces, startFace}} of an ascii polyMesh ``poly`` (.../constant/polyMesh)."""
+    text = (Path(poly) / "boundary").read_text()
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     text = re.sub(r"//[^\n]*", "", text)
     out = {}

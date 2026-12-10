@@ -201,3 +201,85 @@ def test_checkmesh_ok_on_cyclic_case(bs, tmp_path):
     rep = json.loads(js.read_text())
     assert rep["check"]["checked"] is True and rep["check"]["mesh_ok"] is True
     assert "Mesh OK." in (case_dir / "checkMesh.log").read_text()
+
+
+def _write_swept_vtk(path, perm=None, mirror=False):
+    """the fixture's swept grid as a stage vtk; ``perm`` renumbers the node ids of the x = 0 plane,
+    ``mirror`` writes every hex left-handed (i/j axes swapped)."""
+    import meshio
+    from hexdp.core.blockstructure import grid_cells
+
+    r = 0.5 + DR * np.arange(NR + 1)
+    z = DZ * np.arange(NZ + 1)
+    nph = len(PHIS)
+    gid = np.arange((NR + 1) * nph * (NZ + 1)).reshape(NR + 1, nph, NZ + 1)
+    P = np.zeros((gid.size, 3))
+    for i in range(NR + 1):
+        for k, ph in enumerate(PHIS):
+            for j in range(NZ + 1):
+                P[gid[i, k, j]] = (r[i] * np.cos(np.radians(ph)), r[i] * np.sin(np.radians(ph)), z[j])
+    H = grid_cells(gid)
+    if mirror:
+        H = H[:, [0, 3, 2, 1, 4, 7, 6, 5]]            # left-handed winding
+    if perm is not None:                              # renumber the mesh: hex ids and point rows move
+        H = np.asarray(perm)[H]
+        P = P[np.argsort(np.asarray(perm))]
+    meshio.write(path, meshio.Mesh(P, [("hexahedron", H)], cell_data={"block": [np.zeros(N_CELLS, int)]}))
+    return P
+
+
+def test_cyclic_pairing_with_shuffled_plane_ids(tmp_path):
+    """renumbering the nodes of the x = 0 plane must not break the pairing: after the export, the k-th
+    periodic_b face is the partner of the k-th periodic_a face (its centre under the sector rotation),
+    point-wise after the vertex alignment, and the offline checkCoupledPoints passes."""
+    from hexdp.io.blocks_vtk import read_blocks_vtk
+    from hexdp.quality.foam_offline import rotation_matrix
+
+    nph = len(PHIS)
+    plane = np.arange((NR + 1) * nph * (NZ + 1)).reshape(NR + 1, nph, NZ + 1)[:, nph - 1, :].ravel()
+    perm = np.arange(plane.max() + 1)
+    perm[plane] = plane[::-1]                          # reverse the plane's node ids (not the identity)
+    P = _write_swept_vtk(tmp_path / "renum.vtk", perm=perm)
+    bs2 = read_blocks_vtk(tmp_path / "renum.vtk")
+    assert np.array_equal(bs2.fine_points, P)
+    ws, rp = _ws_roles(tmp_path)
+    case_dir, js = write_patch_foam(bs2, tmp_path / "out" / "case", ws=ws, roles=rp, check="never")
+    rep = json.loads(js.read_text())
+    assert rep["sector_planes"]["decision"] == "cyclic"
+    m = fo.read_polymesh(case_dir / "constant" / "polyMesh")
+    pa_, pb_ = m["patches"]["periodic_a"], m["patches"]["periodic_b"]
+    sa, sb, n = pa_["startFace"], pb_["startFace"], pa_["nFaces"]
+    assert n == COUNTS["periodic_a"]
+    ca = np.array([m["points"][f].mean(0) for f in m["faces"][sa:sa + n]])
+    cb = np.array([m["points"][f].mean(0) for f in m["faces"][sb:sb + n]])
+    R = rotation_matrix([0, 0, 1], float(pa_["rotationAngle"]))     # the pairing rotation
+    assert np.abs(ca @ R.T - cb).max() < 1e-9, "periodic_b faces are not the rotated partners"
+    r = fo.coupled_points(m)
+    assert r["n_bad"] == 0, r["n_bad"]
+    assert r["avg_mismatch"] < 1e-9
+
+
+def test_left_handed_vtk_hexes_are_flipped(tmp_path):
+    """_mesh applies the read_blocks_vtk right-handedness check/flip also to the raw vtk hexes (points and
+    node sets untouched): every exported cell is right-handed."""
+    from hexdp.export import patch_foam as pf
+    from hexdp.export.patch_foam import _OFF_AXES
+    from hexdp.io.blocks_vtk import _hex_signed, read_blocks_vtk
+    from hexdp.core.blockstructure import grid_cells
+
+    P = _write_swept_vtk(tmp_path / "left.vtk", mirror=True)
+    bs2 = read_blocks_vtk(tmp_path / "left.vtk")
+    assert np.array_equal(bs2.fine_points, P)
+    pts, hexes = pf._mesh(bs2)
+    assert np.array_equal(pts, P)
+    assert np.array_equal(np.sort(hexes, axis=1), np.sort(grid_cells(  # same cells, mirrored winding
+        np.arange((NR + 1) * len(PHIS) * (NZ + 1)).reshape(NR + 1, len(PHIS), NZ + 1)), axis=1))
+    sgn = lambda hx: np.array([_hex_signed(p[_OFF_AXES]) for p in pts[hx]])
+    assert (sgn(_vtk_hexes(tmp_path / "left.vtk")) < 0).all()   # the vtk hexes are left-handed
+    assert (sgn(hexes) > 0).all(), "left-handed hexes survived the export"
+
+
+def _vtk_hexes(path):
+    from hexdp.quality.check_mesh_openfoam import read_hex_mesh
+
+    return read_hex_mesh(path)[1]

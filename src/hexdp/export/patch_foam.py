@@ -31,6 +31,24 @@ def _resolve_ws(p) -> Path:
     return p
 
 
+_OFF_AXES = np.array([[[0, 4], [3, 7]], [[1, 5], [2, 6]]])   # (i, j, k) hex corner -> node id
+
+
+def _right_handed(pts, hexes):
+    """hexes with every left-handed fine hex mirrored (the io/blocks_vtk._hex_signed check/flip that
+    read_blocks_vtk applies to the structured grids, here per hex on its (i, j, k) corner grid;
+    node sets and the points are untouched)."""
+    from hexdp.io.blocks_vtk import _hex_signed
+
+    hexes = np.asarray(hexes)
+    sgn = np.array([_hex_signed(p[_OFF_AXES]) for p in pts[hexes]])
+    out = hexes.copy()
+    left = sgn < 0
+    if left.any():                               # mirror the i/j axes: swap the base quad's winding
+        out[left] = out[left][:, [0, 3, 2, 1, 4, 7, 6, 5]]
+    return out
+
+
 def _mesh(bs):
     """(points, hexes) of the phi_sweep mesh, points and cells untouched."""
     src = bs.meta.get("source")
@@ -40,7 +58,7 @@ def _mesh(bs):
         except cmo.MeshCheckError:
             pts = None
         if pts is not None and np.array_equal(pts, bs.fine_points):
-            return pts, hexes                    # the vtk point order, no compaction
+            return pts, _right_handed(pts, hexes)   # the vtk point order, no compaction
     return np.asarray(bs.fine_points, float), np.vstack([grid_cells(G) for G in bs.grids])
 
 
@@ -113,12 +131,12 @@ def write_patch_foam(bs, case_dir, ws=None, roles=None, check: str = "auto"):
             raise pa.PatchError("no workspace: pass ws= or set bs.meta['patches']")
         ws = _resolve_ws(mp)
     rp = roles or bs.meta.get("roles")
-    L = pa.load_sidecar(ws, P)
+    L = pa.load_sidecar(ws, P, rp)
     if L is None:
         quads = pa.boundary_quads(P, H)
         L = pa.label_boundary(P, quads, ws, rp)
         try:
-            pa.write_sidecar(ws, P, quads, L)         # cache the labelling for the next export
+            pa.write_sidecar(ws, P, quads, L, rp)     # cache the labelling for the next export
         except OSError:
             pass
     # map every boundary face to its patch by the sorted vertex key
@@ -163,7 +181,12 @@ def write_patch_foam(bs, case_dir, ws=None, roles=None, check: str = "auto"):
                                 f"±{ang:g} deg about ({o_ax.tolist()}, {k_ax.tolist()})")
         from hexdp.strategies.turbo.foam import align_cyclic_vertices
 
-        align_cyclic_vertices(faces, ni, ia.tolist(), ib[j].tolist(), P, rot)
+        # face k of periodic_b must be the partner of face k of periodic_a (strategies/turbo/foam.py:
+        # ib_sorted = [ib[k] for k in j] and the b block reordered), else face k couples to face k
+        ib_sorted = ib[j]
+        faces[ni:][ib] = faces[ni:][ib_sorted]
+        owner[ni:][ib] = owner[ni:][ib_sorted]
+        align_cyclic_vertices(faces, ni, ia.tolist(), ib.tolist(), P, rot)
         axis = " ".join(f"{x:.12g}" for x in k_ax)
         centre = " ".join(f"{x:.12g}" for x in o_ax)
         # each patch's angle maps it onto its neighbour (turbo_foam convention, checkMesh-validated)

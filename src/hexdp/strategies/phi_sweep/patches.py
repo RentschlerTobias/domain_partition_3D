@@ -52,6 +52,7 @@ class Labels:
     dist: np.ndarray                  # (n_quads,) score of the winning segment (0 for plane quads)
     report: dict = field(default_factory=dict)
     keys: np.ndarray | None = None    # (n_quads, 4) sorted vertex ids, only for labels read from a sidecar
+    roles_file: str | None = None     # roles file the labels were made from (sidecar staleness check)
 
     def for_quads(self, quads):
         """patch index for arbitrary quads (rows of vertex ids, any order/winding) through the sorted vertex keys"""
@@ -445,7 +446,7 @@ def label_boundary(P, quads, ws, roles_path, h=None):
                max_dist=float(sc.max()) if len(sc) else 0.0, p99_dist=float(np.percentile(sc, 99)) if len(sc) else 0.0,
                interface_source={str(k): v for k, v in isrc.items()}, rings={str(k): v for k, v in ring_of.items()},
                warnings=warns, n_levels=len(levels))
-    return Labels(names, types, roles, idx, dist, rep)
+    return Labels(names, types, roles, idx, dist, rep, roles_file=str(roles_path))
 
 
 # ------------------------------------------------------------------ sidecar
@@ -453,14 +454,33 @@ def _phash(P):
     return hashlib.sha256(np.ascontiguousarray(P, dtype=np.float64).tobytes()).hexdigest()
 
 
-def write_sidecar(ws, P, quads, labels):
-    """ws/cgrid/patches.json + ws/cgrid/boundary_patches.npz"""
+def _domain_hash(ws):
+    """sha256 over the domain/dom_*.json files (sorted file names + bytes): the segments the labels were
+    measured against."""
+    h = hashlib.sha256()
+    for fn in sorted(glob.glob(f"{ws}/domain/dom_*.json")):
+        h.update(Path(fn).name.encode() + b"\0" + Path(fn).read_bytes())
+    return h.hexdigest()
+
+
+def _file_hash(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def write_sidecar(ws, P, quads, labels, roles=None):
+    """ws/cgrid/patches.json + ws/cgrid/boundary_patches.npz.  The labels also depend on the
+    domain/dom_*.json files and the roles file, so their content hashes go into the sidecar next to the
+    points hash (``roles`` defaults to the file ``label_boundary`` was given, via ``labels.roles_file``)."""
     d = Path(ws) / "cgrid"
     d.mkdir(parents=True, exist_ok=True)
+    roles = roles or labels.roles_file
     rep = labels.report
     doc = dict(names=labels.names, types=labels.types, roles=labels.roles, counts=rep["counts"], cad_faces=rep["cad_faces"],
                sector=rep["sector_planes"], thin_walls=rep["thin_walls"], flowframe_patches=rep["flowframe_patches"],
                max_dist=rep["max_dist"], p99_dist=rep["p99_dist"], sha256=_phash(P), n_quads=int(len(labels.idx)),
+               domain_sha256=_domain_hash(ws),
+               roles_sha256=None if roles is None else _file_hash(roles),
+               roles_path=None if roles is None else str(Path(roles).resolve()),
                report=rep)
     json.dump(doc, open(d / "patches.json", "w"), indent=1)
     keys = np.sort(np.asarray(quads), axis=1)
@@ -468,14 +488,28 @@ def write_sidecar(ws, P, quads, labels):
     np.savez(d / "boundary_patches.npz", keys=keys[order], idx=labels.idx[order], dist=labels.dist[order])
 
 
-def load_sidecar(ws, P):
-    """Labels from the sidecar, or None if missing or written for other points"""
+def load_sidecar(ws, P, roles=None):
+    """Labels from the sidecar, or None if missing or written for other points, other domain/dom_*.json
+    files or a different roles file content (compared against ``roles``, else against the roles file
+    recorded when the sidecar was written)"""
     d = Path(ws) / "cgrid"
     try:
         doc = json.load(open(d / "patches.json"))
         Z = np.load(d / "boundary_patches.npz")
     except (OSError, ValueError):
         return None
-    if doc.get("sha256") != _phash(P):
+    if doc.get("sha256") != _phash(P) or doc.get("domain_sha256") != _domain_hash(ws):
         return None
+    rsha = doc.get("roles_sha256")
+    if rsha is not None:
+        rp = roles if roles is not None else doc.get("roles_path")
+        if rp is not None:
+            try:
+                same = rsha == _file_hash(rp)
+            except OSError:
+                same = True                     # the roles file is gone, its content cannot have changed
+            if not same:
+                return None
+    elif roles is not None:
+        return None                             # roles given but unknown to the sidecar: relabel
     return Labels(doc["names"], doc["types"], doc["roles"], Z["idx"], Z["dist"], doc.get("report", {}), keys=Z["keys"])

@@ -287,3 +287,46 @@ def test_sidecar_roundtrip(mesh, tmp_path):
     assert L2.names == L.names and (L2.for_quads(quads[::-1, ::-1]) == L.idx[::-1]).all()
     assert pa.load_sidecar(ws, P + 1e-3) is None
     assert pa.load_sidecar(tmp_path / "nowhere", P) is None
+
+
+def test_sidecar_keys_on_roles_and_domain(mesh, tmp_path):
+    """the labels depend on the roles file and the domain/dom_*.json files too: changing either makes the
+    sidecar stale (load_sidecar -> None), also for callers that do not pass the roles file."""
+    ws, P, quads, _ = mesh
+    rp = write_roles(tmp_path / "geo" / "walls" / "roles.json", roles_doc())
+    L = pa.label_boundary(P, quads, ws, rp)
+    pa.write_sidecar(ws, P, quads, L)
+    doc = json.load(open(ws / "cgrid" / "patches.json"))
+    assert len(doc["domain_sha256"]) == 64 and len(doc["roles_sha256"]) == 64
+    assert pa.load_sidecar(ws, P, rp) is not None and pa.load_sidecar(ws, P) is not None
+    # the same roles content at another path is still valid
+    rp2 = write_roles(tmp_path / "geo2" / "walls" / "roles.json", roles_doc())
+    assert pa.load_sidecar(ws, P, rp2) is not None
+    # a changed roles file (a renamed label) -> stale; the untouched copy still matches
+    d = json.load(open(rp)); d["faces"][0]["label"] = "other"
+    json.dump(d, open(rp, "w"))
+    assert pa.load_sidecar(ws, P, rp) is None
+    assert pa.load_sidecar(ws, P, rp2) is not None
+    assert pa.load_sidecar(ws, P) is None                     # recorded roles file changed
+    # a changed domain file -> stale, with and without the roles file
+    dom = sorted((ws / "domain").glob("dom_*.json"))[0]
+    dd = json.load(open(dom)); dd["phi"] = 5.0
+    json.dump(dd, open(dom, "w"))
+    assert pa.load_sidecar(ws, P, rp2) is None
+    assert pa.load_sidecar(ws, P) is None
+    # a sidecar written without any roles information stays usable for callers without roles, but a
+    # caller that does pass a roles file gets None (the labels cannot be verified against it)
+    L0 = pa.Labels(L.names, L.types, L.roles, L.idx, L.dist, L.report)
+    pa.write_sidecar(ws, P, quads, L0)
+    doc = json.load(open(ws / "cgrid" / "patches.json"))
+    assert doc["roles_sha256"] is None
+    assert pa.load_sidecar(ws, P) is not None
+    assert pa.load_sidecar(ws, P, rp2) is None
+
+
+def test_sidecar_without_roles_file_still_stores_the_domain_hash(mesh, tmp_path):
+    ws, P, quads, _ = mesh
+    rp = write_roles(tmp_path / "geo" / "walls" / "roles.json", roles_doc())
+    L = pa.label_boundary(P, quads, ws, rp)
+    pa.write_sidecar(ws, P, quads, L)
+    assert pa.load_sidecar(ws, P, rp) is not None

@@ -19,9 +19,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
+
 from hexdp.contracts import ParamSpec, Score
 from hexdp.io.blocks_vtk import read_blocks_vtk
 from hexdp.pipeline.legacy import run_module
+from hexdp.strategies.phi_sweep import patches as pa
 
 PARAMS = {
     "wall_cad": ParamSpec("", "STEP of the wall faces (with a phi_sweep roles.json next to it); empty: the geometry "
@@ -49,6 +52,48 @@ PARAMS = {
 def roles_path(geo_path, params):
     p = Path(params.get("roles") or "")
     return p if str(p) not in ("", ".") else Path(geo_path).with_name("roles.json")
+
+
+def _fine_hexes(bs):
+    import hexdp.core.blockstructure as blk
+
+    return np.vstack([blk.grid_cells(G) for G in bs.grids])
+
+
+def _boundary_quads(bs, ws):
+    """The boundary quads the patch sidecar/labelling is keyed on: those of cgrid/boundary_pts.npz when they
+    belong to these fine points, else the fine boundary faces of the hexes of the block VTK."""
+    f = Path(ws) / "cgrid" / "boundary_pts.npz"
+    if f.exists():
+        Z = np.load(f)
+        if "quads" in Z and "pts" in Z \
+                and np.array_equal(np.asarray(Z["pts"], float), np.asarray(bs.fine_points, float)):
+            return np.asarray(Z["quads"], np.int64)
+    return pa.boundary_quads(bs.fine_points, _fine_hexes(bs))
+
+
+def attach_patches(bs, ws, roles_path, ctx):
+    """Name the boundary quads of the fine mesh with OpenFOAM patches (metadata only: the mesh is not touched,
+    ``face_info`` stays unset so the block_opt/gate/recovery behaviour is unchanged).
+
+    Reuses ``ws/cgrid/patches.json`` (+ ``boundary_patches.npz``) when it was written for these fine points,
+    else labels the quads via ``patches.label_boundary`` and writes the sidecar. Any failure (a PatchError or
+    anything else in the labelling) only logs a warning through ``ctx.decide``: ``bs`` is returned unchanged.
+    Sets ``bs.meta["patches"]`` (the sidecar path) and ``bs.meta["patch_names"]`` on success.
+    """
+    try:
+        if bs.fine_points is None:
+            raise pa.PatchError("no fine points in the block structure")
+        quads = _boundary_quads(bs, ws)
+        labels = pa.load_sidecar(ws, bs.fine_points)
+        if labels is None:
+            labels = pa.label_boundary(bs.fine_points, quads, ws, roles_path)
+            pa.write_sidecar(ws, bs.fine_points, quads, labels)
+        bs.meta["patches"] = str(Path(ws) / "cgrid" / "patches.json")
+        bs.meta["patch_names"] = list(labels.names)
+    except Exception as e:  # noqa: BLE001  (a patch naming failure must not lose the mesh)
+        ctx.decide("phi_sweep", "patch naming skipped, the surface.web.json roles stay as they are",
+                   [f"{type(e).__name__}: {e}"])
 
 
 def _is_wall_roles(rf) -> bool:
@@ -169,5 +214,6 @@ class PhiSweepStrategy:
         bs = read_blocks_vtk(out)
         bs.meta["cad"] = str(step)
         bs.meta["roles"] = str(rp)
+        attach_patches(bs, ws, rp, ctx)
         return bs
 
